@@ -1,0 +1,57 @@
+diff --git a/tools/imatrix/imatrix.cpp b/tools/imatrix/imatrix.cpp
+index 7abd83e..c432d9c 100644
+--- a/tools/imatrix/imatrix.cpp
++++ b/tools/imatrix/imatrix.cpp
+@@ -94,20 +94,31 @@ private:
+ // remove any prefix and suffixes from the name
+ // CUDA0#blk.0.attn_k.weight#0 => blk.0.attn_k.weight
+ static std::string filter_tensor_name(const char * name) {
+-    std::string wname;
+-    const char * p = strchr(name, '#');
+-    if (p != NULL) {
+-        p = p + 1;
+-        const char * q = strchr(p, '#');
+-        if (q != NULL) {
+-            wname = std::string(p, q - p);
+-        } else {
+-            wname = p;
++    // scheduler copies of weights are named "<backend>#<name>#<n>" or, in newer builds, "s<split>#<backend>#<name>"
++    // (e.g. "s4#MTL0#blk.0.ffn_down_exps.weight"): return the '#'-separated segment that holds the tensor name,
++    // i.e. the first one with a '.' (backend and split tags have none). E007 fix, qwen4-35b-m2.
++    if (strchr(name, '#') == NULL) {
++        return name;
++    }
++    std::string s(name), seg, first_after_hash;
++    size_t pos = 0;
++    int idx = 0;
++    while (true) {
++        const size_t q = s.find('#', pos);
++        seg = s.substr(pos, q == std::string::npos ? std::string::npos : q - pos);
++        if (idx == 1) {
++            first_after_hash = seg;
++        }
++        if (seg.find('.') != std::string::npos) {
++            return seg;
++        }
++        if (q == std::string::npos) {
++            break;
+         }
+-    } else {
+-        wname = name;
++        pos = q + 1;
++        idx++;
+     }
+-    return wname;
++    return first_after_hash; // old behaviour
+ }
+ 
+ static void process_tensor_name(const std::string & input, std::string & layer, std::string & tensor) {
+@@ -630,7 +641,7 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void *
+             e.counts.resize(n_as, 0);
+         }
+         else if (e.values.size() != (size_t)src1->ne[0]*n_as) {
+-            LOG_ERR("%s: inconsistent size for %s (%d vs %d)\n", __func__, wname.c_str(), (int)e.values.size(), (int)(src1->ne[0]*n_as));
++            LOG_ERR("%s: inconsistent size for %s (raw name '%s', op %s) (%d vs %d)\n", __func__, wname.c_str(), src0->name, ggml_op_desc(t), (int)e.values.size(), (int)(src1->ne[0]*n_as));
+             exit(1); //GGML_ABORT("fatal error");
+         }
+         else if (e.counts.size() != (size_t)n_as) {

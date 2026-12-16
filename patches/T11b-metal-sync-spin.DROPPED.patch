@@ -1,0 +1,13 @@
+# DROPPED (E010, 2026-12-13): no gain in reverse-order A/B. Insert into ggml_metal_synchronize before waitUntilCompleted, plus #include <sched.h>.
+        // E010/T11b (qwen4-35b-m2): GGML_METAL_SYNC_SPIN=1 polls the status (yielding) instead of blocking in
+        // waitUntilCompleted, to cut the wake-up latency of the ~26 MoE-cache syncs per decode token
+        static int spin = -1;
+        if (spin < 0) {
+            const char * v = getenv("GGML_METAL_SYNC_SPIN");
+            spin = v && atoi(v) != 0;
+        }
+        if (spin) {
+            while ([ctx->cmd_buf_last status] < MTLCommandBufferStatusCompleted) {
+                sched_yield();
+            }
+        }

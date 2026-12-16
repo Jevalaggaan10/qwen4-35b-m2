@@ -1,0 +1,19 @@
+== memory read bandwidth (2 GiB buffer) ==
+  1 threads:   52.5 GB/s
+  4 threads:   64.3 GB/s
+  8 threads:   62.8 GB/s
+== writing 8.0 GiB test file ==
+== SSD sequential read, F_NOCACHE ==
+  8 MiB blocks, 1 threads:   1.52 GB/s
+  8 MiB blocks, 4 threads:   2.89 GB/s
+  8 MiB blocks, 8 threads:   3.36 GB/s
+== SSD random read, F_NOCACHE ==
+    16384 B, QD1 :   0.19 GB/s     11701 IOPS    85.5 us/op
+    16384 B, QD8 :   1.09 GB/s     66393 IOPS   120.5 us/op
+    16384 B, QD32:   1.98 GB/s    120741 IOPS   265.0 us/op
+   262144 B, QD1 :   1.40 GB/s      5349 IOPS   186.9 us/op
+   262144 B, QD8 :   3.19 GB/s     12184 IOPS   656.6 us/op
+   262144 B, QD32:   3.12 GB/s     11907 IOPS  2687.5 us/op
+  1048576 B, QD1 :   2.26 GB/s      2160 IOPS   463.0 us/op
+  1048576 B, QD8 :   3.33 GB/s      3177 IOPS  2518.4 us/op
+  1048576 B, QD32:   3.31 GB/s      3155 IOPS  10143.4 us/op

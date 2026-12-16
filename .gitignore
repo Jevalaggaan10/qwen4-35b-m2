@@ -1,0 +1,30 @@
+# Model weights (download from huggingface.co/unsloth/Qwen4-35B-A3B-GGUF, see PLAN.md §6)
+models/**/*.gguf
+*.gguf
+
+# Third-party sources (rebuild: see CLAUDE.md; our changes live in patches/)
+vendor/
+
+# Local environments and build outputs
+.venv-ane/
+bench/hwbench
+__pycache__/
+*.pyc
+build/
+build-*/
+
+# Large Instruments traces (xctrace bundles, ~218 MB)
+results/traces/
+
+# macOS
+.DS_Store
+
+# Keep the public repo minimal: local working files and raw logs stay out
+CLAUDE.md
+research_notes/
+results/*
+!results/ppl_fixed_text.txt
+!results/ppl_fixed_text.sha256
+models/UD-Q2_K_XL/actual.txt
+models/e007/*
+!models/e007/types_head_q4_k.txt

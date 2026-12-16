@@ -1,0 +1,74 @@
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 93184e4..930c939 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -29,9 +29,18 @@
+ #include <TargetConditionals.h>
+ #endif
+ 
++// E005 (qwen4-35b-m2): macOS uses the iOS direct-I/O path (F_NOCACHE pread, CPU staging buffer on unified memory,
++// host_statistics64 free-RAM probe). On macOS the automatic choice stays off: direct I/O only with LLAMA_MOE_CACHE_DIRECT_IO=1,
++// so a build with this patch behaves like stock unless the env var is set.
++#if defined(__APPLE__) && (TARGET_OS_IOS || TARGET_OS_OSX)
++#define LLAMA_MOE_APPLE 1
++#else
++#define LLAMA_MOE_APPLE 0
++#endif
++
+ #if defined(__linux__)
+ #include <unistd.h>
+-#elif defined(__APPLE__) && TARGET_OS_IOS
++#elif LLAMA_MOE_APPLE
+ #include <fcntl.h>
+ #include <mach/mach.h>
+ #include <unistd.h>
+@@ -436,7 +445,7 @@ static size_t llama_moe_cache_mem_available() {
+         cg = pos == std::string::npos || pos == 0 ? "" : cg.substr(0, pos);
+     }
+     return avail;
+-#elif defined(__APPLE__) && TARGET_OS_IOS
++#elif LLAMA_MOE_APPLE
+     // free pages, plus the file pages and purgeable pages that can be reclaimed
+     vm_statistics64_data_t vm;
+     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+@@ -526,10 +535,10 @@ struct moe_cache_reader {
+     bool   stop    = false;
+ 
+     moe_cache_reader(const llama_model & model, const std::vector<ggml_backend_t> & backends) {
+-#if defined(__linux__) || defined(_WIN32) || (defined(__APPLE__) && TARGET_OS_IOS)
++#if defined(__linux__) || defined(_WIN32) || LLAMA_MOE_APPLE
+         size_t align_max = 1;
+         for (const auto & m : model.get_mappings()) {
+-#if defined(__APPLE__) && TARGET_OS_IOS
++#if LLAMA_MOE_APPLE
+             // no O_DIRECT: F_NOCACHE skips the page cache, the reads stay page aligned
+             auto f = std::make_unique<llama_file>(m.path.c_str(), "rb", false);
+             const size_t align  = (size_t) sysconf(_SC_PAGESIZE);
+@@ -563,7 +572,7 @@ struct moe_cache_reader {
+             ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+             ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
+             size_t pad = 0;
+-#if defined(__APPLE__) && TARGET_OS_IOS
++#if LLAMA_MOE_APPLE
+             // unified memory: no pinned host buffer type, the device reads a CPU buffer directly
+             if (buft == nullptr) {
+                 buft = ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
+@@ -635,7 +644,7 @@ struct moe_cache_reader {
+ 
+     // a short read continues at an aligned offset
+     static bool read_piece(const piece & p) {
+-#if defined(__linux__) || defined(_WIN32) || (defined(__APPLE__) && TARGET_OS_IOS)
++#if defined(__linux__) || defined(_WIN32) || LLAMA_MOE_APPLE
+         size_t done = 0;
+         while (done < p.n_need) {
+ #ifdef _WIN32
+@@ -1456,6 +1465,9 @@ struct llama_moe_cache::impl {
+                     mem_avail = mem_after > deferred ? mem_after - deferred : 0;
+                 }
+                 bool direct_io = mem_after > 0 && (double) mapped > 1.2*(double) mem_avail;
++#if defined(__APPLE__) && TARGET_OS_OSX
++                direct_io = false; // macOS: opt-in only, see LLAMA_MOE_APPLE
++#endif
+                 if (env_direct_io != nullptr && *env_direct_io != '\0') {
+                     direct_io = atoi(env_direct_io) != 0;
+                 }
