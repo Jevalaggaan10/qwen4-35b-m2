@@ -95,16 +95,28 @@ Why ANE is **not** the main path: no 2-bit/4-bit block quant (int8/fp16 only →
 
 Round-3 rules: both-order A/B (`bench/ab_server.sh`), PPL budget ≤ 3.515 total (q4_K head already uses +0.6%), tools ≥ 18/20, coding 5/5, 64K needle 3/3. Dead ends found by the research (don't retry): expert prediction/prefetch (measured negative on Apple twice), running predicted experts directly, MTP with p-min, DFlash (no Qwen4 drafter), REAP (needs BF16), trellis/EXL3 quants (no Metal), other engines (best 16 GB number elsewhere 15.0 tok/s on M5), MTLSharedEvent signalling (−8%), shared-expert overlap (0.05 ms vs 0.87 ms gap).
 
-**Round 4 — start only after Round 3 is done** (added 2026-12-16; candidate ideas, none run yet.)
+**Round 4 — reach the device limit** (revised 2026-12-16; none run yet)
 
-| Step | What | Expected |
-|---|---|---|
-| E022 | **Ceiling check before stopping**: re-run the §3 roofline against the final Round-3 decode. Rule: no "done" while the main bottleneck is < ~60% of roofline (we are ~30% of 45-55 tok/s) unless a structural barrier is written down; two rounds < 5% gain = stop. Write the verdict + barrier (26 slot-map syncs, E010) here | decides whether E023-E026 run |
-| E023 | **Requant from a higher-precision source** (redo of E007, which failed because it requantized already-3-bit IQ experts). Download Q8_0/BF16 GGUF (needs user OK, size TBD), imatrix on our calibration text, mix: attention / DeltaNet / shared / router / PLE kept as-is, expert gate+up IQ2_XXS, down Q2_K, **all 256 experts kept** → ~11.4 GiB. Goal: most experts resident in RAM → fewer misses and syncs. Known risks: REAP-style pruning and double-quantizing gate/up to Q2_K can break coding gates even while top-5 logits still match | decode +20-60% (est.), PPL risk |
-| E024 | **MTP + cheap drafters combined**: only if E015 (ngram-mod) is positive. Idea: stack `--mtp 3` with suffix + ngram-cache drafting; our MTP alone was −25-35% (E002). Test llama.cpp's n-gram lookup / ngram-cache with and without MTP on the 20-tool suite (repetitive tool-call JSON) | 0 on prose, + on tool turns |
-| E025 | **Gate additions**: top-1 / top-5 logit agreement vs the unmodified UD-Q2_K_XL in `bench/gates.py`, as an early cheap check only — never a substitute for the coding / tool gates (logits can pass while coding fails). Keep PPL as the primary quality number | catches regressions earlier |
-| E026 | **Custom-engine tier (research first, no code)**: Round-3 research found the best 16 GB Apple number elsewhere is 15.0 tok/s, so only worth it if E022 shows a gap llama.cpp structurally can't close; candidate base flash-moe. Report before building | unknown |
+Ceiling accounting (E022, done on paper — `ggufbytes` over the fast GGUF): bytes read per decode token = dense 1.60 GB (Q8_0 0.92, Q5_K 0.52) + LM head 0.29 + shared expert 0.09 + routed experts 8/256 × 13.72 = 0.43 → **2.41 GB/token**. At the measured ~89 GB/s GPU stream rate the lossless batch-1 roofline is **~37 tok/s** (42 at 100 GB/s). We decode ~15.5 → **~42% of roofline**: per token ~65 ms = ~27 ms ideal bandwidth + ~15 ms kernel inefficiency (small/launch-bound mat-vecs) + ~23 ms GPU idle at the 26 slot-map syncs (E010/E013). Below the 60% rule, with a known partial barrier (syncs) → not done.
 
+Lessons carried into this round:
+- On the unmodified UD-Q2_K_XL our llama.cpp stack (15.5 tok/s) is already level with a well-tuned custom engine, so the remaining gap is not "llama.cpp vs custom engine".
+- The proven next lever for this model is **multi-token verification**: MTP drafting (up to 3 tokens) plus suffix/ngram drafting, made cheap by verify kernels that read each weight block once for all draft tokens.
+- A requant of interior experts from this same file (gate/up IQ2_XXS, down Q2_K) only looks fine on functional gates; we measured it at PPL +27% and +1-7% speed (E007 B), so it stays rejected.
+- Unified memory can't add bandwidth by letting CPU and GPU work on experts at the same time; split-memory tricks (VRAM cushions, PCIe tuning, per-core ISA fixes) don't apply.
+
+Run order: **E025 first** (cheap, local; its own same-run A/B against the current `fast` stack, so earlier comparisons stay valid; if kept it becomes the base for everything after), then E023 → E024 → E026 → E028. E027 needs a download OK.
+
+| Step | What | Why / evidence | Expected |
+|---|---|---|---|
+| E022 | ✅ Ceiling accounting (above) + adopt the stop rule: independent auditor subagent with a fixed brief after each round; stop only at ≥ 60% of roofline or a written structural barrier, or two rounds < 5% gain | prevents stopping early and self-certifying | process |
+| **E023** | **Re-test MTP on the current stack**: `--spec-type draft-mtp --spec-draft-n-max 1 / 2 / 3`, alone and stacked with `ngram-mod` (the `edit` preset flags); both-order A/B on chat, tool suite and edit workloads | our only MTP test (E002) ran before the expert cache, under 5-7 GB swap, n-max 1, once. Verify now shares the 2 GB of dense + head reads across draft tokens (Metal `mul_mv_ext` handles 2-8 tokens in one pass) and shares the 26 syncs per step | 0 to +60% if acceptance ≥ 70% |
+| E024 | Multi-token verify for routed experts (only if E023 shows expert re-reads dominate verify): MUL_MAT_ID path that reads an expert block once for all draft tokens routed to it | the research found llama.cpp Metal re-reads each token's experts in small batches | makes E023 pay at n-max 2-3 |
+| E025 | Dense Q8_0 → Q6_K requant (local, from the near-lossless Q8_0; experts untouched). First time the kernel on the exported shapes (`bench/mv_model.sh`) — E017 showed some K-quant kernels are compute-bound on M2 | dense Q8_0 is 0.92 of the 2.41 GB/token | +5-9% decode, PPL ≈ +0.1-0.3% |
+| E026 | Gate addition: top-1 / top-5 logit agreement vs the unmodified model as an early cheap check — never replacing coding/tool gates (logits can pass while coding fails) | catches regressions earlier | process |
+| E027 | Whole model GPU-resident: Unsloth UD-IQ1_M main (~10.8 GB, needs download OK) → no CPU-side experts, no syncs; retune wired limit ~13 GB | removes the 23 ms idle outright; quality cost KLD 0.25 vs 0.09 (Unsloth) → separate lossy preset | +40-100% (est.) |
+| E028 | Small-op fusion (T7-T9) only if a fresh profile after E023-E025 shows ≥ 3% of wall in elementwise/norm ops | ~15 ms/token kernel inefficiency is partly launch overhead | +0-5% |
+| — | Dropped from the earlier draft: requant from a higher-precision source (Q8_0 = 60 GB, BF16 = 113 GB, disk 39 GB free); custom engine (no evidence it beats our stack on unmodified weights) | | |
 
 ### 5a. Metal trick checklist (each measured on/off, kept only if faster here)
 
