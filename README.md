@@ -8,9 +8,9 @@ The model is bigger than the machine's memory (27.7 GB of weights on a 16 GB Mac
 |---|---:|---:|
 | Decode, short chat | ~4 tok/s | **15.5 tok/s** (17 warm) |
 | Decode at 16K / 64K context | 4.5 / — | **15.4 / 12.7** |
-| Prefill, long prompt | ~40 tok/s | **~105 tok/s** |
+| Prefill, 16K / 64K prompt | ~40 tok/s | **~130 / 125 tok/s** |
 | Time to first token | 12-13 s | **~2.5 s** |
-| Perplexity | 3.4125 | 3.4125 (`quality`) · 3.4331 (`fast`) |
+| Perplexity | 3.4125 | 3.4125 (`quality`) · 3.4624 (`fast`) |
 
 Measured on a MacBook Pro 13" M2 (Mac14,7), 16 GB, macOS 26.5.
 
@@ -23,7 +23,7 @@ Measured on a MacBook Pro 13" M2 (Mac14,7), 16 GB, macOS 26.5.
 # 2. llama.cpp at 758aae5 + patches
 git clone https://github.com/ggml-org/llama.cpp vendor/llama.cpp
 git -C vendor/llama.cpp checkout 758aae5
-git -C vendor/llama.cpp apply ../../patches/E005-expert-slot-pool.patch ../../patches/T14-mv-geometry-q8_0-short-rows.patch
+git -C vendor/llama.cpp apply ../../patches/{E005-expert-slot-pool,T14-mv-geometry-q8_0-short-rows,E018-cache-prior}.patch
 cmake -S vendor/llama.cpp -B vendor/llama.cpp/build -DCMAKE_BUILD_TYPE=Release -DGGML_METAL=ON -DLLAMA_CURL=OFF
 cmake --build vendor/llama.cpp/build -j 8 --target llama-server
 
@@ -31,7 +31,7 @@ cmake --build vendor/llama.cpp/build -j 8 --target llama-server
 sudo sysctl iogpu.wired_limit_mb=12288
 
 # 4. run — OpenAI-compatible server on 127.0.0.1:8080
-launch/qwen4.sh fast        # or: quality | turbo | ultra-ctx
+launch/qwen4.sh fast        # or: quality | turbo | ultra-ctx | edit
 ```
 
 ## What made it fast
@@ -41,8 +41,11 @@ launch/qwen4.sh fast        # or: quality | turbo | ultra-ctx
 - **Flash attention.** +34% decode at 16K.
 - **A mis-shaped Metal kernel** for short q8_0 rows, [re-tiled](patches/T14-mv-geometry-q8_0-short-rows.patch) for the M2: 2.25× on that kernel.
 - **Lighter output layer** (q6_K → q4_K) for the `fast` preset.
+- **Cache-aware routing.** A small nudge toward experts already in the GPU cache ([patch](patches/E018-cache-prior.patch)): +6.6% cold decode for +0.85% perplexity.
+- **Bigger prompt batches** (`-ub 1024`): +33% prefill at 16K.
+- **`edit` preset** with n-gram drafting: +34% on turns that rewrite existing text or code.
 
-Things that didn't help are written down too — speculative decoding, spin-waits, re-quantizing experts, the Neural Engine — with numbers.
+Things that didn't help are written down too — speculative decoding, spin-waits, re-quantizing experts, fewer experts per token, the Neural Engine — with numbers.
 
 ## Repo
 

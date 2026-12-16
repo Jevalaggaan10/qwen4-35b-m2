@@ -28,3 +28,4 @@ results/*
 models/UD-Q2_K_XL/actual.txt
 models/e007/*
 !models/e007/types_head_q4_k.txt
+patches/ROUND3-worktree-before-cleanup.patch

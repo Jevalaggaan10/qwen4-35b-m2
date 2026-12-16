@@ -177,4 +177,18 @@ def run_stream(body):
     }))
 
 
-{"chat": chat, "tool": tool, "long": lambda: run_stream(long())}[MODE]()
+def edit():
+    # copy-heavy edit turn (E015): paste a source file, ask for a one-line change and the whole file back
+    import pathlib
+    src = pathlib.Path(__file__).resolve().parents[1].joinpath("bench/xtrace_parse.py").read_text()[:4000]
+    prompt = ("Here is a Python file:\n\n```python\n" + src + "\n```\n\n"
+              "Rename the function `text` to `node_text` everywhere it is defined or called. "
+              "Reply with the complete updated file in one ```python code block and nothing else.")
+    return {
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": 700, "temperature": 0.2, "top_p": 0.8, "top_k": 20, "seed": 42, "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+
+
+{"chat": chat, "tool": tool, "long": lambda: run_stream(long()), "edit": lambda: run_stream(edit())}[MODE]()

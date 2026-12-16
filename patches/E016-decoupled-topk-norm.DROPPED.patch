@@ -1,0 +1,20 @@
+# DROPPED (round 3, 2026-12-16): code removed from vendor/llama.cpp; full tree diff before removal in patches/ROUND3-worktree-before-cleanup.patch
+# E016: PPL +3.6% at k1=6/k2=8 (budget +2.4%), see PLAN §7
+
+    // E016 (qwen4-35b-m2): decoupled normalization (arXiv 2609.04575). With LLAMA_MOE_K2=k2 > n_expert_used, the weights of
+    // the n_expert_used selected experts are divided by the probability mass of the top-k2 experts instead of their own sum,
+    // so cutting n_expert_used (--override-kv <arch>.expert_used_count=int:k1) does not inflate the expert branch.
+    static const int moe_k2 = [] { const char * v = getenv("LLAMA_MOE_K2"); return v ? atoi(v) : 0; }();
+    const bool decoupled = norm_w && moe_k2 > n_expert_used && moe_k2 <= n_expert && gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX &&
+        selected_experts_in == nullptr && arch != LLM_ARCH_GROVEMOE;
+
+
+--- in norm_w block, replacing the weights_sum line:
+        ggml_tensor * weights_sum = nullptr;
+        if (decoupled) {
+            ggml_tensor * top_k2 = ggml_argsort_top_k(ctx0, selection_probs, moe_k2);           // [k2, n_tokens]
+            ggml_tensor * w_k2   = ggml_get_rows(ctx0, probs, top_k2);                           // [1, k2, n_tokens]
+            weights_sum = ggml_sum_rows(ctx0, ggml_reshape_2d(ctx0, w_k2, moe_k2, n_tokens));   // [1, n_tokens]
+        } else {
+            weights_sum = ggml_sum_rows(ctx0, weights); // [1, n_tokens]
+        }

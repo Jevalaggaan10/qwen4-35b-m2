@@ -83,17 +83,28 @@ Why ANE is **not** the main path: no 2-bit/4-bit block quant (int8/fp16 only →
 | E011 ✅ 2026-12-13 (q4_K head: PPL +0.6%, decode +2-3%) | **LM head** — q6_K output.weight reads 417 MB/token (~5 ms): requantize only output.weight to q5_K / q4_K from the local GGUF (keep if PPL ≤ +1% and faster); top-k candidate head only if cheap | −1-2 ms/token |
 | E012 ✅ 2026-12-13 (flat, keep 26/4096; presets + gates updated) | Re-tune placement (`--n-cpu-moe` / `--moe-cache-mib`) on the final stack, update `launch/qwen4.sh`, re-run gates | — |
 | | **Round 3 (from research 2026-12-14, `reports/MoE decode speedups on M2.md`; none run yet; all gains are estimates)** | |
-| E013 | Time the parts of each ~0.87 ms per-layer sync (readback / slot plan / pread / encode+commit) — decides E020 | diagnostic |
-| E014 | Prefill batch sweep `-ub/-b` 1024 / 2048 (only ≤ 512 tested; curve was still rising); measure with the 16K server test | prefill +15-50% |
-| E015 | `--spec-type ngram-mod` (`--spec-ngram-size-n 24 --draft-min 48 --draft-max 64`) as an opt-in preset; flags only | 0 on new text, +50-180% on edits / copy-heavy turns |
-| E016 | Fewer experts with decoupled normalization (run top-6, divide by top-8 prob sum; then 5/4 over top-16) — patch at `norm_w` in `src/llama-graph.cpp`; plain `expert_used_count=6` = +4% PPL (arXiv 2609.04575) | decode +3-8% |
-| E017 | LM head q4_K → q3_K (local requant) | +1-2% |
-| E018 | Cache-Prior: bias router selection toward experts resident in the MoE cache (λ sweep 0.2-0.5), weights from unmodified logits (arXiv 2412.00099) | +3-10% cold |
-| E019 | Fresh Unsloth UD-IQ2_M main file (~15 GB download, needs user OK) | −2% to +6% |
-| E020 | Pre-encode next GPU work while CPU plans slots — only if E013 shows encode+commit ≥ 0.25 ms/sync | 0-15% |
-| E021 | Cached-experts-only routing (syncs 26 → ~1) — only if E018 at full strength stays in the PPL budget | up to +30-45%, high quality risk |
+| E013 ✅ 2026-12-16 (diagnostic: 0.2 ms wait+readback, ~1 ms/miss × 0.2, 0.27 ms encode+commit) | Time the parts of each ~0.87 ms per-layer sync (readback / slot plan / pread / encode+commit) — decides E020 | diagnostic |
+| E014 ✅ kept `-ub 1024` (+33% 16K prefill) | Prefill batch sweep `-ub/-b` 1024 / 2048 (only ≤ 512 tested; curve was still rising); measure with the 16K server test | prefill +15-50% |
+| E015 ✅ kept as opt-in `edit` preset (+34% edit turns) | `--spec-type ngram-mod` (`--spec-ngram-size-n 24 --draft-min 48 --draft-max 64`) as an opt-in preset; flags only | 0 on new text, +50-180% on edits / copy-heavy turns |
+| E016 ❌ dropped (6/8 PPL +3.6%) | Fewer experts with decoupled normalization (run top-6, divide by top-8 prob sum; then 5/4 over top-16) — patch at `norm_w` in `src/llama-graph.cpp`; plain `expert_used_count=6` = +4% PPL (arXiv 2609.04575) | decode +3-8% |
+| E017 ❌ dropped (q3_K head kernel slower) | LM head q4_K → q3_K (local requant) | +1-2% |
+| E018 ✅ kept λ=0.1 (+6.6% cold, PPL +0.85%) | Cache-Prior: bias router selection toward experts resident in the MoE cache (λ sweep 0.2-0.5), weights from unmodified logits (arXiv 2412.00099) | +3-10% cold |
+| E019 ⏭ not run (download not approved) | Fresh Unsloth UD-IQ2_M main file (~15 GB download, needs user OK) | −2% to +6% |
+| E020 ❌ dropped (built: no gain) | Pre-encode next GPU work while CPU plans slots — only if E013 shows encode+commit ≥ 0.25 ms/sync | 0-15% |
+| E021 ❌ not built (λ=1 PPL 28.7) | Cached-experts-only routing (syncs 26 → ~1) — only if E018 at full strength stays in the PPL budget | up to +30-45%, high quality risk |
 
 Round-3 rules: both-order A/B (`bench/ab_server.sh`), PPL budget ≤ 3.515 total (q4_K head already uses +0.6%), tools ≥ 18/20, coding 5/5, 64K needle 3/3. Dead ends found by the research (don't retry): expert prediction/prefetch (measured negative on Apple twice), running predicted experts directly, MTP with p-min, DFlash (no Qwen4 drafter), REAP (needs BF16), trellis/EXL3 quants (no Metal), other engines (best 16 GB number elsewhere 15.0 tok/s on M5), MTLSharedEvent signalling (−8%), shared-expert overlap (0.05 ms vs 0.87 ms gap).
+
+**Round 4 — start only after Round 3 is done** (added 2026-12-16; candidate ideas, none run yet.)
+
+| Step | What | Expected |
+|---|---|---|
+| E022 | **Ceiling check before stopping**: re-run the §3 roofline against the final Round-3 decode. Rule: no "done" while the main bottleneck is < ~60% of roofline (we are ~30% of 45-55 tok/s) unless a structural barrier is written down; two rounds < 5% gain = stop. Write the verdict + barrier (26 slot-map syncs, E010) here | decides whether E023-E026 run |
+| E023 | **Requant from a higher-precision source** (redo of E007, which failed because it requantized already-3-bit IQ experts). Download Q8_0/BF16 GGUF (needs user OK, size TBD), imatrix on our calibration text, mix: attention / DeltaNet / shared / router / PLE kept as-is, expert gate+up IQ2_XXS, down Q2_K, **all 256 experts kept** → ~11.4 GiB. Goal: most experts resident in RAM → fewer misses and syncs. Known risks: REAP-style pruning and double-quantizing gate/up to Q2_K can break coding gates even while top-5 logits still match | decode +20-60% (est.), PPL risk |
+| E024 | **MTP + cheap drafters combined**: only if E015 (ngram-mod) is positive. Idea: stack `--mtp 3` with suffix + ngram-cache drafting; our MTP alone was −25-35% (E002). Test llama.cpp's n-gram lookup / ngram-cache with and without MTP on the 20-tool suite (repetitive tool-call JSON) | 0 on prose, + on tool turns |
+| E025 | **Gate additions**: top-1 / top-5 logit agreement vs the unmodified UD-Q2_K_XL in `bench/gates.py`, as an early cheap check only — never a substitute for the coding / tool gates (logits can pass while coding fails). Keep PPL as the primary quality number | catches regressions earlier |
+| E026 | **Custom-engine tier (research first, no code)**: Round-3 research found the best 16 GB Apple number elsewhere is 15.0 tok/s, so only worth it if E022 shows a gap llama.cpp structurally can't close; candidate base flash-moe. Report before building | unknown |
+
 
 ### 5a. Metal trick checklist (each measured on/off, kept only if faster here)
 
@@ -279,6 +290,8 @@ Base = E005 best (stock MoE cache 3072 MiB, cpu-share 0, macOS direct I/O, `--n-
 
 *Updated after round 2 (E010-E012): decode 15.5 cold / 17.1 warm / 14.6 tool, 16K decode 15.4, PPL 3.4331 (+0.6% from the q4_K head; 3.4125 with the `quality` preset).*
 
+*Updated after round 3 (E013-E021, 2026-12-16): fast preset adds `-ub 1024` and Cache-Prior λ=0.1 → long-prompt prefill +32% (16K: ~130 tok/s, 64K: 125 tok/s), decode about neutral vs round 2 (warm +18%, tool +6%, cold −4%, 16K −9%, all within noisy same-session A/Bs), PPL 3.4624; new opt-in `edit` preset (+34% on copy-heavy edit turns). Dropped: fewer experts (PPL), q3_K head (slower kernel), pre-encoding (no gain); cache-only routing not viable (PPL 28.7 at full bias).*
+
 | Metric | E001 stock (clean A) | **Best (E006 stack)** |
 |---|---|--- |
 | Decode, short chat (server) | 3.6-4.2 tok/s | **14-15.4 cold, 16.5-17.4 warm, 13-14.7 tool call** |
@@ -316,6 +329,33 @@ Where the remaining gap is (after round 2): ~35% GPU idle per decode token from 
 
 **E012 placement re-tune on the final stack** (q4_K head): (24, 3584) 15.91/17.63/14.64, (26, 4096) 15.74/17.52/14.83 and 15.57/17.33/14.55, (28, 4608) 15.27/17.69/14.71 → flat within noise; **keep `--n-cpu-moe 26 --moe-cache-mib 4096`**. `launch/qwen4.sh`: fast/turbo/ultra-ctx use the q4_K-head model when present, quality keeps the original q6_K head.
 - Final (`results/e012_*`): server decode **15.52 cold / 17.13 warm / 14.58 tool**, 16K prompt prefill 101.9 tok/s, **16K decode 15.38**; gates: fast coding 5/5, tools **19/20** (one case answered in text instead of calling send_email; was 20/20 with the q6_K head — a small q4_K-head effect or sampling), quality tools 20/20, ultra-ctx 64K needle 3/3 (prefill 107, decode 12.7).
+
+### Round 3: E013-E021 (2026-12-16)
+
+Rules: both-order A/B, PPL budget ≤ 3.515 for the fast preset, gates on the final stack, every code change env-gated in `patches/`. Sources and per-source results: [SOURCES.md](SOURCES.md) §5. Measurement conditions were noisier than round 2: swap 5-8 GB until Chrome was closed mid-round, load average 4-11 from other processes → absolute tok/s are lower than round 2's clean runs; only same-run A/B deltas are used for decisions. Column "GPU-resident model" = whether the result would still matter for a planned fully GPU-resident smaller model (E022, UD-IQ1_M ~10.8 GB, no CPU-side experts → no MoE-cache syncs).
+
+| Step | What was done | Result | Decision | GPU-resident model (E022) |
+|---|---|---|---|---|
+| **E013** sync anatomy (`patches/E013-sync-profiler.patch`, `LLAMA_SYNC_PROF=1`) | timers in the MoE-cache copy callback and the scheduler split loop, 400-token decode | per CPU-side layer sync: wait for GPU + id readback 200-230 µs, slot plan 1-4 µs, expert uploads 150-230 µs (only 0.16-0.23 misses/sync → ~1 ms per miss incl. direct-I/O pread), slot-map write ~20 µs; scheduler encode+commit of the next split 240-315 µs (≈ 0.27 ms) | encode+commit ≥ 0.25 ms → E020 built | n/a (no syncs) |
+| **E014** prefill ubatch (flags) | `-ub` 512 / 1024 / 2048 (`-b` ≥ ub), 16K-prompt server test, order 512→2048→512 | 16K prefill 95.9/107.7 → **136.6/134.0 (+33%)** → 141.8/154.4 (+45%); short decode 12.4/13.6 → 15.7/14.8 → 14.0/**5.8** (2048 collapsed once under swap pressure); 64K needle still passes at 1024 (prefill 107 → **125 tok/s**) | **keep `-ub 1024 -b 2048`** | likely still helps (amortizes weight reads per ubatch), smaller gain |
+| **E015** `ngram-mod` (flags) | `--spec-type ngram-mod --spec-ngram-mod-n-min 12 --spec-ngram-mod-n-max 64`; new `edit` workload in `bench/chat_client.py` (paste a 4 KB file, rename a function, return the whole file) | edit turn 12.13/13.16 → **16.96/17.57 tok/s (+34%)**, 84% draft acceptance, turn time 67 → 53 s; fresh chat cold −3%/+9%, warm +6/+8% | **keep as opt-in `edit` preset** (fresh text not slower) | yes, probably larger (verify is cheaper when resident) |
+| **E016** fewer experts (`--override-kv qwen4exp.expert_used_count=int:k1` + decoupled denominator `LLAMA_MOE_K2`) | k=6 speed A/B both orders; PPL for plain 6, 6/8, 5/16, 4/16 | decode k=6 vs 8 ≈ +5% (cold +1.5%, tool +6%); PPL plain-6 3.8019 (+10.7%), **6/8 3.5574 (+3.6%)**, 5/16 3.9131, 4/16 4.2122 | **drop** (over budget; paper's −1.6% does not transfer to 2-3-bit experts) — `patches/E016-decoupled-topk-norm.DROPPED.patch` | maybe re-test (different bits), expect worse at IQ1 |
+| **E017** q3_K LM head | head kernel on the exported shape | q4_K 3.06 ms (87 GB/s) vs **q3_K 4.04 ms (51 GB/s)** — q3_K mat-vec is compute-bound on M2 | **drop** (no model built) | same kernel result |
+| **E018** Cache-Prior (`patches/E018-cache-prior.patch`, `LLAMA_MOE_CACHE_PRIOR=λ`) | per CPU-side layer, add λ·(top-1 prob)·resident-mask to the selection scores; mask = cache state when the graph starts (graph input, no new sync); weights from unbiased probs | PPL λ=0.05 3.4310, **λ=0.1 3.4624 (+0.85%)**, 0.2 3.5613, 0.35 3.8946, 0.5 4.3382, 1.0 **28.72**; speed at λ=0.1 (both orders): cold 13.32/14.31 → **14.82/14.63 (+6.6%)**, warm +5%, tool ±0, short prompt +11% | **keep λ=0.1** in fast/turbo/ultra-ctx/edit (not in quality) | n/a (no cache) |
+| E019 fresh UD-IQ2_M | — | — | not run (download not approved) | — |
+| **E020** pre-encode next split (built, then removed) | Metal deferred commit + scheduler encodes split L+1 before the copy callback, commits after it | greedy output byte-identical over 200 tokens, but A/B (both orders) cold −3%/−1%, warm +19%/−6%, tool −3%/−32% → no gain; also needed the last split excluded (encode-before-readback corrupted the selected expert ids there) | **drop** — `patches/E020-preencode-next-split.DROPPED.patch` | n/a |
+| **E021** cache-only routing | not built | λ=1.0 already gives PPL 28.7: the model does not tolerate cache-steered routing | **not built** | n/a |
+
+**Round-3 stack vs round-2 stack** (same session, both orders, load average 9-11; `results/r3ab_*`):
+
+| | Round 2 fast | Round 3 fast (`-ub 1024` + Cache-Prior 0.1) | Change |
+|---|---|---|---|
+| 16K prompt prefill | 95.3 / 100.9 | **132.9 / 126.0** | **+32%** |
+| Short prompt (67 / 208 tok) | 20.7 / 19.0 · 52.2 / 47.2 | 22.5 / 23.9 · 53.3 / 64.3 | +16% / +18% |
+| Decode cold / warm / tool | 12.78 / 14.11 / 11.37 · 13.99 / 12.47 / 12.05 | 12.95 / 15.67 / 12.20 · 12.63 / 15.67 / 12.65 | −4% / +18% / +6% |
+| Decode @ 16K | 13.01 / 13.71 | 11.40 / 12.80 | −9% (mixed) |
+
+Final gates on the round-3 stack (`results/r3_*`): fast coding **5/5**, tools **18/20** (exactly the threshold; two calendar/search requests answered in text), edit tools 19/20, ultra-ctx 64K needle **3/3** (prefill 125, decode 12.4 tok/s). PPL of the fast stack **3.4624** (budget 3.515). Net: a clear prefill gain, decode about neutral overall (warm/tool up, cold and long-context decode slightly down within noise), large wins on copy-heavy edit turns via the opt-in preset.
 
 ## 8. Design notes
 

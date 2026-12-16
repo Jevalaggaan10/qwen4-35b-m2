@@ -1,0 +1,90 @@
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 815e645..1dff41d 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -2358,6 +2358,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         struct ggml_backend_sched_split * split = &splits[split_id];
+         int split_backend_id = split->backend_id;
+         ggml_backend_t split_backend = sched->backends[split_backend_id];
++        const int64_t split_t0 = ggml_time_us(); // E013
+ 
+         // ensure the previous split's async work has completed before we start
+         // this split, the allocator may have reused buffer regions across splits
+@@ -2385,6 +2386,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         // after the copies above, which may read host memory reused by the copies of the next split
+         // before the weights, whose copy callback may queue large uploads
+         ggml_backend_sched_prefetch_inputs(sched, split_id);
++
+         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+             struct ggml_tensor * input = split->inputs[input_id].tensor;
+             if (ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
+@@ -2393,10 +2395,23 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         }
+ 
+         if (!sched->callback_eval) {
++            // E013 (qwen4-35b-m2): LLAMA_SYNC_PROF=1 times input copies (incl. copy callbacks) and encode+commit per split
++            static const bool sync_prof = [] { const char * v = getenv("LLAMA_SYNC_PROF"); return v && atoi(v) != 0; }();
++            const int64_t tc0 = sync_prof ? ggml_time_us() : 0;
+             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+             if (ec != GGML_STATUS_SUCCESS) {
+                 return ec;
+             }
++            if (sync_prof && split->n_inputs > 0) {
++                static int64_t n = 0, t_enc = 0, t_in = 0, n_nodes = 0;
++                const int64_t tc1 = ggml_time_us();
++                t_enc += tc1 - tc0; t_in += tc0 - split_t0; n_nodes += split->graph.n_nodes; n++;
++                if (n % 2000 == 0) {
++                    fprintf(stderr, "E013 sched n=%lld splits with inputs: input copies (incl. MoE copy callback) %.1f us, encode+commit %.1f us, nodes/split %.0f\n",
++                            (long long) n, (double) t_in/n, (double) t_enc/n, (double) n_nodes/n);
++                    n = t_enc = t_in = n_nodes = 0;
++                }
++            }
+         } else {
+             // similar to ggml_backend_compare_graph_backend
+             for (int j0 = 0; j0 < split->graph.n_nodes; j0++) {
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -1896,10 +1896,15 @@
+         const int32_t n_used = l.n_used;
+         GGML_ASSERT(n_used > 0 && ggml_nelements(sel) % n_used == 0);
+         const int64_t n_tokens = ggml_nelements(sel)/n_used;
++
++        // E013 (qwen4-35b-m2): LLAMA_SYNC_PROF=1 times the parts of this per-layer sync
++        static const bool sync_prof = [] { const char * v = getenv("LLAMA_SYNC_PROF"); return v && atoi(v) != 0; }();
++        const int64_t tp0 = sync_prof ? ggml_time_us() : 0;
+ 
+         ids.resize(ggml_nelements(sel));
+         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
+         ggml_backend_synchronize(backend);
++        const int64_t tp1 = sync_prof ? ggml_time_us() : 0;
+ 
+         if (trace != nullptr) {
+             write_trace(il, n_used);
+@@ -1916,6 +1921,7 @@
+         if (!g.lru.plan(il, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
+             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
+         }
++        const int64_t tp2 = sync_prof ? ggml_time_us() : 0;
+         if (has_cpu) {
+             int32_t * cpu_map = (int32_t *) l.cpu_map->data;
+             for (int32_t e : l.cpu_experts) {
+@@ -1970,8 +1976,19 @@
+         st.cpu    += cpu.size();
+         st.bytes  += bytes;
+ 
++        const int64_t tp3 = sync_prof ? ggml_time_us() : 0;
+         // the next copy synchronizes the backend before it changes the slot map again
+         ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
++        if (sync_prof && n_tokens == 1) {
++            static int64_t n = 0, t_wait = 0, t_plan = 0, t_up = 0, t_map = 0, n_fill = 0;
++            const int64_t tp4 = ggml_time_us();
++            t_wait += tp1 - tp0; t_plan += tp2 - tp1; t_up += tp3 - tp2; t_map += tp4 - tp3; n_fill += (int64_t) fills.size(); n++;
++            if (n % 2000 == 0) {
++                fprintf(stderr, "E013 moe_copy n=%lld: wait+readback %.1f us, plan %.1f us, expert uploads(incl. pread) %.1f us, slot-map set %.1f us, fills/call %.2f\n",
++                        (long long) n, (double) t_wait/n, (double) t_plan/n, (double) t_up/n, (double) t_map/n, (double) n_fill/n);
++                n = t_wait = t_plan = t_up = t_map = n_fill = 0;
++            }
++        }
+ 
+         return true;
+     }

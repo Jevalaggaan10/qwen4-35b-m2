@@ -1,0 +1,103 @@
+# DROPPED (round 3, 2026-12-16): code removed from vendor/llama.cpp; full tree diff before removal in patches/ROUND3-worktree-before-cleanup.patch
+# E020: no gain in both-order A/B; also needed the last split excluded (encode-before-readback corrupted the selected ids there), see PLAN §7
+
+        // E020 (qwen4-35b-m2): LLAMA_PREENCODE=1 encodes a split with host-weight inputs (MoE-cache slot maps) before
+        // their copy callbacks run, so the encode overlaps the wait for the previous split; it is committed after them
+        typedef bool (*defer_fn_t)(ggml_backend_t, bool);
+        typedef bool (*commit_fn_t)(ggml_backend_t);
+        static const bool preencode_env = [] { const char * v = getenv("LLAMA_PREENCODE"); return v && atoi(v) != 0; }();
+        bool preencoded = false;
+        if (preencode_env && !sched->callback_eval && split_id < sched->n_splits - 1) { // not the last split (see PLAN E020)
+            bool has_host_weight = false;
+            for (int input_id = 0; input_id < split->n_inputs && !has_host_weight; input_id++) {
+                has_host_weight = ggml_backend_sched_is_host_weight(split->inputs[input_id].tensor) &&
+                    ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id]);
+            }
+            ggml_backend_dev_t dev = has_host_weight ? ggml_backend_get_device(split_backend) : NULL;
+            ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : NULL;
+            defer_fn_t set_defer = reg ? (defer_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_metal_set_defer_commit") : NULL;
+            if (set_defer && set_defer(split_backend, true)) {
+                enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+                set_defer(split_backend, false);
+                if (ec != GGML_STATUS_SUCCESS) {
+                    return ec;
+                }
+                preencoded = true;
+            }
+        }
+
+
+
+        if (preencoded) {
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(split_backend));
+            commit_fn_t commit = (commit_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_metal_commit_pending");
+            const bool committed = commit(split_backend); // a graph that did not fit one command buffer was already committed normally
+            if (getenv("LLAMA_PREENCODE_DEBUG")) {
+                fprintf(stderr, "E020 split %d/%d n_inputs=%d nodes=%d preencoded, committed=%d\n", split_id, sched->n_splits, split->n_inputs, split->graph.n_nodes, (int) committed);
+            }
+        } else if (!sched->callback_eval) {
+
+
+// E020 (qwen4-35b-m2): deferred commit. While set, a graph that fits one command buffer is encoded but neither
+// enqueued nor committed; ggml_metal_commit_pending() commits it (after the caller's own uploads were queued).
+void ggml_metal_set_defer_commit(ggml_metal_t ctx, bool defer);
+bool ggml_metal_commit_pending (ggml_metal_t ctx);
+
+
+    // E020: deferred commit (see ggml_metal_set_defer_commit)
+    bool                 defer_commit;
+    id<MTLCommandBuffer> cmd_buf_pending;
+
+        res->defer_commit    = false;
+        res->cmd_buf_pending = nil;
+void ggml_metal_set_defer_commit(ggml_metal_t ctx, bool defer) {
+    ctx->defer_commit = defer;
+}
+
+bool ggml_metal_commit_pending(ggml_metal_t ctx) {
+    id<MTLCommandBuffer> cmd_buf = ctx->cmd_buf_pending;
+    if (cmd_buf == nil) {
+        return false;
+    }
+    ctx->cmd_buf_pending = nil;
+    [cmd_buf commit]; // enqueued now, after the uploads the caller queued meanwhile
+    [ctx->cmd_bufs_ext addObject:cmd_buf];
+    ctx->cmd_buf_last = cmd_buf;
+    return true;
+}
+
+
+
+// E020 (qwen4-35b-m2): deferred commit, reached by the scheduler through get_proc_address
+static bool ggml_backend_metal_set_defer_commit(ggml_backend_t backend, bool defer) {
+    if (!ggml_backend_is_metal(backend)) {
+        return false;
+    }
+    ggml_metal_set_defer_commit((ggml_metal_t) backend->context, defer);
+    return true;
+}
+
+static bool ggml_backend_metal_commit_pending(ggml_backend_t backend) {
+    if (!ggml_backend_is_metal(backend)) {
+        return false;
+    }
+    return ggml_metal_commit_pending((ggml_metal_t) backend->context);
+}
+
+    if (strcmp(name, "ggml_backend_metal_set_defer_commit") == 0) {
+        return (void *)ggml_backend_metal_set_defer_commit;
+    }
+    if (strcmp(name, "ggml_backend_metal_commit_pending") == 0) {
+        return (void *)ggml_backend_metal_commit_pending;
+    }
+
+
+        if (getenv("LLAMA_PREENCODE_DEBUG")) {
+            bool bad = false;
+            for (int32_t v : ids) { bad |= v < 0 || v >= 256; }
+            if (bad || il >= 24) {
+                fprintf(stderr, "E020 copy il=%d sel=%s n=%zu bad=%d ids[0..3]=%d %d %d %d buf=%s\n", il, sel->name, ids.size(), (int) bad,
+                        ids[0], ids.size() > 1 ? ids[1] : -9, ids.size() > 2 ? ids[2] : -9, ids.size() > 3 ? ids[3] : -9,
+                        sel->buffer ? ggml_backend_buffer_name(sel->buffer) : "none");
+            }
+        }
