@@ -9,7 +9,8 @@
 #   edit       fast + n-gram speculation (ngram-mod): +34% on copy-heavy edit turns, neutral on fresh text (E015)
 #   agent      fast + MTP speculation (3 draft tokens), smaller MoE cache so the draft context fits (E023)
 #
-# env: PORT (default 8080), HOST (default 127.0.0.1)
+# env: PORT (default 8080), HOST (default 127.0.0.1), MODEL=path to another main GGUF (e.g. the 6-bit-dense
+#      models/e025/Qwen4-35B-A3B-dense-q6_k-00001-of-00002.gguf), used by every preset
 # Needs the patched build in vendor/llama.cpp (patches E005 + T14 applied; both are inert unless their env var is set).
 # GPU wired limit: these presets are tuned for `sudo sysctl iogpu.wired_limit_mb=12288` (resets on reboot). If it is 0
 # (default ~10.7 GB cap) a smaller GPU placement is used instead and a warning is printed.
@@ -43,6 +44,7 @@ export LLAMA_MOE_CACHE_DIRECT_IO=1 GGML_METAL_T14=1
 [ "$PRESET" = quality ] || export LLAMA_MOE_CACHE_PRIOR=0.1
 MAIN="$MAIN_FAST"
 [ "$PRESET" = quality ] && MAIN="$M-00001-of-00002.gguf"
+MAIN=${MODEL:-$MAIN}
 BASE=(-m "$MAIN" --ple "$M-00002-of-00002.gguf"
       -ot per_layer_token_embd=CPU --load-mode mmap --lazy-mode on -ngl 999 -fa on --moe-cache-cpu-share 0
       -ub 1024 -b 2048 --host "$HOST" --port "$PORT")

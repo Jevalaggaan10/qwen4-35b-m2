@@ -408,6 +408,24 @@ MTP wins tool (+46% over N) and edit turns (+26%); combining with ngram adds not
 
 **Independent audit (2026-12-20, fresh read-only agent): STOP the 8-bit track.** Default decode was flat in round 3 and round 4 (two rounds < 5%), E024 and E028 measured negative or < 3%. Ratios to publish: 16K decode 3.9x, 64K decode 3.5x and prefill 4.2x (single runs), 16K prefill 3.7x (3.0-4.5x), short chat a range (1.7-4.4x, stock runs disagree), PPL +1.5%. Barrier as written: the 26 slot-map syncs (~0.87 ms each: ~0.2 GPU wait, ~0.2 miss load, 0.27 CPU encode, so not all idle GPU time) plus ~15 ms kernel inefficiency; the sync barrier only holds while experts live on the CPU side, so it is structural for this track, not for the project (E027 whole-model-on-GPU stays open, needs approval of a download). Overlapping encode with the wait was already tried as pre-encode (E020, no gain). Open: M3/M4 runs to choose MTP alone vs MTP + ngram; stock vs best compares stack against stack (different head, flags).
 
+### Round 4: 6-bit dense track (E025, 2026-12-20)
+
+Model `models/e025/Qwen4-35B-A3B-dense-q6_k` (dense layers Q6_K, experts unchanged, 15.9 GB; built 2026-12-16). Stock = stock flags on the same file, best = `fast` stack with `MODEL=` override (`bench/round4_q6_chain.sh`, same order S1 B1 B2 S2, B64 S64, PPL, gates). Separate session from the 8-bit runs, so 8-bit vs 6-bit is not a same-session A/B.
+
+| tok/s | Stock S1 / S2 | Best B1 / B2 (mean) | Ratio |
+|---|---|---|---|
+| Decode, cold chat | 6.61 / 9.54 | 16.55 / 16.67 (16.6) | 1.7-2.5x |
+| Decode, warm chat | 4.20 / 8.73 | 18.05 / 18.03 (18.0) | 2.1-4.3x |
+| Decode, tool call | 3.62 / 8.19 | 16.31 / 16.86 (16.6) | 2.0-4.6x |
+| Cold TTFT (s) | 11.9 / 10.0 | 2.35 / 2.24 | 4-5x faster |
+| 16K decode | 5.15 / 4.07 (4.6) | 15.79 / 15.54 (15.7) | **3.4x** |
+| 16K prefill | 27.5 / 27.4 | 133.3 / 132.1 (132.7) | **4.8x** |
+| 64K decode (1 run) | 3.64 | 13.84 | **3.8x** |
+| 64K prefill (1 run) | 27.2 | 128.5 | **4.7x** |
+| PPL | 3.4204 | 3.4589 | +1.1% |
+
+Gates (`fast` + 6-bit, `results/r4q6_fast_gates.log`): coding 5/5, tools 20/20, logits 492/512 (96.1%). Pass. Best runs agree closely (swap lower than in the 8-bit session). Against the 8-bit `fast` numbers from the earlier session the 6-bit build is ~3-7% faster decode, ~20% faster prefill and slightly lower PPL (3.4589 vs 3.4624), but that is cross-session; a both-order same-session A/B would be needed before switching the default.
+
 In a 4-token verify step, loading missing experts costs 1.2-3.5 ms per CPU-side layer (0.4-2.1 loads), more than the GPU wait (0.5-1.2 ms). Expert loading, not repeated expert reads, is what limits MTP here.
 
 ## 8. Design notes

@@ -4,15 +4,17 @@ Qwen4-35B-A3B — a 35B mixture-of-experts model — running at **15+ tokens/s o
 
 The model is bigger than the machine's memory (27.7 GB of weights on a 16 GB Mac), so most of the work is about moving the right experts at the right time.
 
-| | Stock llama.cpp | This repo (`fast`) |
-|---|---:|---:|
-| Decode, short chat | 3.5-9 tok/s | **15.5 tok/s** (16 warm) |
-| Decode at 16K / 64K context | 3.9 / 3.7 | **15.1 / 13.0** |
-| Prefill, 16K / 64K prompt | 29 / 27 tok/s | **~110 / 112 tok/s** |
-| Time to first token | 9-18 s | **~2.8 s** |
-| Perplexity | 3.4125 | 3.4624 (`fast`) · 3.4125 (`quality`) |
+Two builds of the model: **8-bit** (dense layers Q8_0, the original Unsloth UD-Q2_K_XL) and **6-bit** (dense layers requantized to Q6_K, 15.9 GB).
 
-Same machine, same session, same prompts (`bench/stock_vs_best.sh`).
+| | 8-bit stock | 8-bit ours | 6-bit stock | 6-bit ours |
+|---|---:|---:|---:|---:|
+| Decode, short chat (tok/s) | 3.5-9 | **15.5** | 6.6-9.5 | **16.6** |
+| Decode at 16K / 64K context | 3.9 / 3.7 | **15.1 / 13.0** | 4.6 / 3.6 | **15.7 / 13.8** |
+| Prefill, 16K / 64K prompt | 29 / 27 | **109 / 112** | 27 / 27 | **133 / 128** |
+| Time to first token | 9-18 s | **2.8 s** | 10-12 s | **2.3 s** |
+| Perplexity (lower is better) | 3.4125 | 3.4624 | 3.4204 | 3.4589 |
+
+Stock and ours run on the same model file, machine and prompts (`bench/stock_vs_best.sh`); each build was measured in its own session. Run the 6-bit build with `MODEL=models/e025/Qwen4-35B-A3B-dense-q6_k-00001-of-00002.gguf launch/qwen4.sh fast`.
 Measured on a MacBook Pro 13" M2 (Mac14,7), 16 GB, macOS 26.5.
 
 ## Quick start
