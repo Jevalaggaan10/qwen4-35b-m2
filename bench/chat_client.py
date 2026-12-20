@@ -191,4 +191,13 @@ def edit():
     }
 
 
-{"chat": chat, "tool": tool, "long": lambda: run_stream(long()), "edit": lambda: run_stream(edit())}[MODE]()
+def long64():
+    # ~62K-token prompt from the calibration docs + one question; decode 128 tokens (needs -c 65536)
+    import pathlib
+    body = long()
+    text = pathlib.Path(__file__).resolve().parents[1].joinpath("results/e007_calib_text.txt").read_text()[:220000]
+    body["messages"][0]["content"] = text + "\n\nIn 100 words: what is this document about?"
+    return body
+
+
+{"chat": chat, "tool": tool, "long64": lambda: run_stream(long64()), "long": lambda: run_stream(long()), "edit": lambda: run_stream(edit())}[MODE]()

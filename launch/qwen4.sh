@@ -7,6 +7,7 @@
 #   quality    unmodified math: original q6_K head, no cache-prior routing bias, thinking on
 #   ultra-ctx  64K context (needle gate), non-thinking, smaller MoE cache to leave room for KV
 #   edit       fast + n-gram speculation (ngram-mod): +34% on copy-heavy edit turns, neutral on fresh text (E015)
+#   agent      fast + MTP speculation (3 draft tokens), smaller MoE cache so the draft context fits (E023)
 #
 # env: PORT (default 8080), HOST (default 127.0.0.1)
 # Needs the patched build in vendor/llama.cpp (patches E005 + T14 applied; both are inert unless their env var is set).
@@ -30,10 +31,10 @@ HOST=${HOST:-127.0.0.1}
 
 WIRED=$(sysctl -n iogpu.wired_limit_mb 2>/dev/null || echo 0)
 if [ "$WIRED" -ge 12288 ]; then
-    NCMOE=26; CACHE=4096; TURBO_NCMOE=30; TURBO_CACHE=5120; UCTX_CACHE=3072
+    NCMOE=26; CACHE=4096; TURBO_NCMOE=30; TURBO_CACHE=5120; UCTX_CACHE=3072; AGENT_CACHE=3584
 else
     echo "warning: iogpu.wired_limit_mb=$WIRED (default cap). Run: sudo sysctl iogpu.wired_limit_mb=12288 for the tuned placement." >&2
-    NCMOE=30; CACHE=3072; TURBO_NCMOE=30; TURBO_CACHE=3072; UCTX_CACHE=2048
+    NCMOE=30; CACHE=3072; TURBO_NCMOE=30; TURBO_CACHE=3072; UCTX_CACHE=2048; AGENT_CACHE=2560
 fi
 
 # engine: engram on CPU (mmap, lazy rows), MoE cache with macOS direct I/O (E005), q8_0 short-row mat-vec geometry (T14), FA on,
@@ -55,7 +56,9 @@ case "$PRESET" in
     ultra-ctx) ARGS=(--n-cpu-moe "$NCMOE" --moe-cache-mib "$UCTX_CACHE" -c 65536 -np 1 "${NOTHINK[@]}") ;;
     edit)      ARGS=(--n-cpu-moe "$NCMOE" --moe-cache-mib "$CACHE" -c 16384 "${NOTHINK[@]}"
                      --spec-type ngram-mod --spec-ngram-mod-n-min 12 --spec-ngram-mod-n-max 64) ;;
-    *) echo "unknown preset '$PRESET' (fast|turbo|quality|ultra-ctx|edit)" >&2; exit 2 ;;
+    agent)     ARGS=(--n-cpu-moe "$NCMOE" --moe-cache-mib "$AGENT_CACHE" -c 16384 "${NOTHINK[@]}"
+                     --spec-type draft-mtp --spec-draft-n-max 3) ;;
+    *) echo "unknown preset '$PRESET' (fast|turbo|quality|ultra-ctx|edit|agent)" >&2; exit 2 ;;
 esac
 
 echo "preset=$PRESET model=$MAIN wired_limit_mb=$WIRED port=$PORT" >&2

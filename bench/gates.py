@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """E008 verification gates against a running llama-server (OpenAI API on 127.0.0.1:PORT).
 
-usage: gates.py PORT coding|tools|needle|all [--needle-chars N]
+usage: gates.py PORT coding|tools|needle|logits|logits-ref|all [--needle-chars N]
 Prints one JSON line per gate: {"gate": ..., "passed": n, "total": n, "ok": bool, "details": [...], "seconds": s}
 
 - coding: 5 small Python tasks. The model's function is extracted from the reply and run against asserts in a
@@ -10,6 +10,8 @@ Prints one JSON line per gate: {"gate": ..., "passed": n, "total": n, "ok": bool
   expected name and the expected key arguments (case-insensitive substring). Gate passes at >= 18/20.
 - needle: 3 facts placed at 10% / 50% / 90% of a long filler context built from local text
   (results/e007_calib_text.txt, repeated). All 3 must be recalled. Default ~230K chars (~60K tokens).
+- logits (E026): top-1 agreement / top-5 overlap of greedy next-token predictions vs bench/e026_logits_ref.json
+  (made once with `logits-ref` on the unmodified `quality` model). Early cheap check; thresholds LOGITS_MIN_TOP1/TOP5.
 """
 import json
 import os
@@ -167,6 +169,91 @@ def gate_needle(n_chars):
     return passed, len(NEEDLES), passed == len(NEEDLES), details
 
 
+# ---------------------------------------------------------------- logits (E026)
+# Top-1 / top-5 agreement of greedy next-token predictions vs a reference made once with the unmodified model
+# (`launch/qwen4.sh quality`, `gates.py PORT logits-ref`). Same context at every position: the candidate decodes
+# greedily along the reference text; at the first disagreement the reference token is forced and decoding resumes
+# from there (prompt cache makes the re-sync cheap). Early, cheap check only: it never replaces coding/tools.
+LOGIT_PROMPTS = [
+    "Explain in three sentences why the sky is blue.",
+    "Write a Python function that returns the n-th Fibonacci number iteratively.",
+    "List five practical tips for writing clear commit messages.",
+    "Summarize the plot of a heist story set on a space station, in one paragraph.",
+    "What is the difference between a process and a thread? Answer briefly.",
+    "Translate to German: The train leaves at seven, so we should hurry.",
+    "Give a short SQL query that returns the ten most recent orders per customer.",
+    "Describe how a hash map handles collisions.",
+]
+LOGIT_N = 64
+LOGIT_REF = ROOT / "bench/e026_logits_ref.json"
+BASE = f"http://127.0.0.1:{PORT}"
+
+
+def post(path, body, timeout=3600):
+    req = urllib.request.Request(BASE + path, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+def prompt_ids(text):
+    tpl = post("/apply-template", {"messages": [{"role": "user", "content": text}]})["prompt"]
+    return post("/tokenize", {"content": tpl, "add_special": False, "parse_special": True})["tokens"]
+
+
+def greedy(ids, n):
+    r = post("/completion", {"prompt": ids, "n_predict": n, "temperature": 0, "top_k": 1, "n_probs": 5,
+                             "cache_prompt": True, "samplers": ["top_k"], "seed": 42})
+    out = []
+    for p in r.get("completion_probabilities", []):
+        tops = [t["id"] for t in p.get("top_logprobs", p.get("probs", []))][:5]
+        out.append((p["id"], tops))
+    return out
+
+
+def gate_logits_ref():
+    ref = []
+    for text in LOGIT_PROMPTS:
+        ids = prompt_ids(text)
+        gen = greedy(ids, LOGIT_N)
+        ref.append({"prompt": text, "ids": ids, "tokens": [g[0] for g in gen], "top5": [g[1] for g in gen]})
+    LOGIT_REF.write_text(json.dumps(ref))
+    n = sum(len(r["tokens"]) for r in ref)
+    return n, n, True, [{"written": str(LOGIT_REF.relative_to(ROOT)), "positions": n}]
+
+
+def gate_logits(min_top1=float(os.environ.get("LOGITS_MIN_TOP1", "0.90")), min_top5=float(os.environ.get("LOGITS_MIN_TOP5", "0.80"))):
+    ref = json.loads(LOGIT_REF.read_text())
+    n_pos = n_top1 = 0
+    ov5 = 0.0
+    details = []
+    for r in ref:
+        toks, top5 = r["tokens"], r["top5"]
+        pos, agree, reqs = 0, 0, 0
+        while pos < len(toks):
+            gen = greedy(r["ids"] + toks[:pos], len(toks) - pos)
+            reqs += 1
+            if not gen:
+                break
+            for j, (tok, tops) in enumerate(gen):
+                i = pos + j
+                ov5 += len(set(tops) & set(top5[i])) / max(1, len(top5[i]))
+                n_pos += 1
+                if tok == toks[i]:
+                    agree += 1
+                    continue
+                pos = i + 1  # force the reference token, resume after it
+                break
+            else:
+                pos += len(gen)
+        n_top1 += agree
+        details.append({"prompt": r["prompt"][:40], "top1": f"{agree}/{len(toks)}", "requests": reqs})
+    top1 = n_top1 / max(1, n_pos)
+    top5 = ov5 / max(1, n_pos)
+    details.insert(0, {"top1_agreement": round(top1, 4), "top5_overlap": round(top5, 4), "positions": n_pos,
+                       "min_top1": min_top1, "min_top5": min_top5})
+    return n_top1, n_pos, top1 >= min_top1 and top5 >= min_top5, details
+
+
 def run(name, f, *a):
     t0 = time.time()
     p, n, ok, det = f(*a)
@@ -178,7 +265,8 @@ if __name__ == "__main__":
     nc = 230000
     if "--needle-chars" in sys.argv:
         nc = int(sys.argv[sys.argv.index("--needle-chars") + 1])
-    gates = {"coding": (gate_coding,), "tools": (gate_tools,), "needle": (gate_needle, nc)}
-    sel = list(gates) if WHAT == "all" else [WHAT]
+    gates = {"coding": (gate_coding,), "tools": (gate_tools,), "needle": (gate_needle, nc),
+             "logits": (gate_logits,), "logits-ref": (gate_logits_ref,)}
+    sel = ["coding", "tools", "needle"] if WHAT == "all" else [WHAT]
     results = [run(g, *gates[g]) for g in sel]
     sys.exit(0 if all(results) else 1)

@@ -19,7 +19,7 @@ echo "=== llama-server $EXTRA ===" >> "$LOG"
 T0=$(date +%s)
 # /usr/bin/time ignores SIGINT, so signals must go to its child (the real llama-server), never to $SPID.
 # shellcheck disable=SC2086
-/usr/bin/time -l bench/tmo.sh 1800 $B/llama-server -m ${MAIN_GGUF:-$M-00001-of-00002.gguf} --ple $M-00002-of-00002.gguf \
+/usr/bin/time -l bench/tmo.sh ${SERVER_TMO:-1800} $B/llama-server -m ${MAIN_GGUF:-$M-00001-of-00002.gguf} --ple $M-00002-of-00002.gguf \
   -ot per_layer_token_embd=CPU --load-mode mmap --lazy-mode on $EXTRA \
   --reasoning off --host 127.0.0.1 --port $PORT -lv 3 > "$SLOG" 2>&1 &
 SPID=$!

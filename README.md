@@ -4,14 +4,15 @@ Qwen4-35B-A3B — a 35B mixture-of-experts model — running at **15+ tokens/s o
 
 The model is bigger than the machine's memory (27.7 GB of weights on a 16 GB Mac), so most of the work is about moving the right experts at the right time.
 
-| | Stock llama.cpp | This repo |
+| | Stock llama.cpp | This repo (`fast`) |
 |---|---:|---:|
-| Decode, short chat | ~4 tok/s | **15.5 tok/s** (17 warm) |
-| Decode at 16K / 64K context | 4.5 / — | **15.4 / 12.7** |
-| Prefill, 16K / 64K prompt | ~40 tok/s | **~130 / 125 tok/s** |
-| Time to first token | 12-13 s | **~2.5 s** |
-| Perplexity | 3.4125 | 3.4125 (`quality`) · 3.4624 (`fast`) |
+| Decode, short chat | 3.5-9 tok/s | **15.5 tok/s** (16 warm) |
+| Decode at 16K / 64K context | 3.9 / 3.7 | **15.1 / 13.0** |
+| Prefill, 16K / 64K prompt | 29 / 27 tok/s | **~110 / 112 tok/s** |
+| Time to first token | 9-18 s | **~2.8 s** |
+| Perplexity | 3.4125 | 3.4624 (`fast`) · 3.4125 (`quality`) |
 
+Same machine, same session, same prompts (`bench/stock_vs_best.sh`).
 Measured on a MacBook Pro 13" M2 (Mac14,7), 16 GB, macOS 26.5.
 
 ## Quick start
@@ -31,7 +32,7 @@ cmake --build vendor/llama.cpp/build -j 8 --target llama-server
 sudo sysctl iogpu.wired_limit_mb=12288
 
 # 4. run — OpenAI-compatible server on 127.0.0.1:8080
-launch/qwen4.sh fast        # or: quality | turbo | ultra-ctx | edit
+launch/qwen4.sh fast        # or: quality | turbo | ultra-ctx | edit | agent
 ```
 
 ## What made it fast
@@ -44,8 +45,9 @@ launch/qwen4.sh fast        # or: quality | turbo | ultra-ctx | edit
 - **Cache-aware routing.** A small nudge toward experts already in the GPU cache ([patch](patches/E018-cache-prior.patch)): +6.6% cold decode for +0.85% perplexity.
 - **Bigger prompt batches** (`-ub 1024`): +33% prefill at 16K.
 - **`edit` preset** with n-gram drafting: +34% on turns that rewrite existing text or code.
+- **`agent` preset** with the model's built-in multi-token prediction: +46% on tool calls, +26% on edit turns; no gain on plain chat.
 
-Things that didn't help are written down too — speculative decoding, spin-waits, re-quantizing experts, fewer experts per token, the Neural Engine — with numbers.
+Things that didn't help are written down too — speculative decoding for plain chat, spin-waits, re-quantizing experts, fewer experts per token, the Neural Engine — with numbers.
 
 ## Repo
 

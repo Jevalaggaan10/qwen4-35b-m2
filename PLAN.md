@@ -95,7 +95,7 @@ Why ANE is **not** the main path: no 2-bit/4-bit block quant (int8/fp16 only →
 
 Round-3 rules: both-order A/B (`bench/ab_server.sh`), PPL budget ≤ 3.515 total (q4_K head already uses +0.6%), tools ≥ 18/20, coding 5/5, 64K needle 3/3. Dead ends found by the research (don't retry): expert prediction/prefetch (measured negative on Apple twice), running predicted experts directly, MTP with p-min, DFlash (no Qwen4 drafter), REAP (needs BF16), trellis/EXL3 quants (no Metal), other engines (best 16 GB number elsewhere 15.0 tok/s on M5), MTLSharedEvent signalling (−8%), shared-expert overlap (0.05 ms vs 0.87 ms gap).
 
-**Round 4 — reach the device limit** (revised 2026-12-16; none run yet)
+**Round 4 — reach the device limit** (revised 2026-12-16; 8-bit track done 2026-12-20, see §7 Round 4)
 
 Ceiling accounting (E022, done on paper — `ggufbytes` over the fast GGUF): bytes read per decode token = dense 1.60 GB (Q8_0 0.92, Q5_K 0.52) + LM head 0.29 + shared expert 0.09 + routed experts 8/256 × 13.72 = 0.43 → **2.41 GB/token**. At the measured ~89 GB/s GPU stream rate the lossless batch-1 roofline is **~37 tok/s** (42 at 100 GB/s). We decode ~15.5 → **~42% of roofline**: per token ~65 ms = ~27 ms ideal bandwidth + ~15 ms kernel inefficiency (small/launch-bound mat-vecs) + ~23 ms GPU idle at the 26 slot-map syncs (E010/E013). Below the 60% rule, with a known partial barrier (syncs) → not done.
 
@@ -110,12 +110,12 @@ Run order: **E025 first** (cheap, local; its own same-run A/B against the curren
 | Step | What | Why / evidence | Expected |
 |---|---|---|---|
 | E022 | ✅ Ceiling accounting (above) + adopt the stop rule: independent auditor subagent with a fixed brief after each round; stop only at ≥ 60% of roofline or a written structural barrier, or two rounds < 5% gain | prevents stopping early and self-certifying | process |
-| **E023** | **Re-test MTP on the current stack**: `--spec-type draft-mtp --spec-draft-n-max 1 / 2 / 3`, alone and stacked with `ngram-mod` (the `edit` preset flags); both-order A/B on chat, tool suite and edit workloads | our only MTP test (E002) ran before the expert cache, under 5-7 GB swap, n-max 1, once. Verify now shares the 2 GB of dense + head reads across draft tokens (Metal `mul_mv_ext` handles 2-8 tokens in one pass) and shares the 26 syncs per step | 0 to +60% if acceptance ≥ 70% |
-| E024 | Multi-token verify for routed experts (only if E023 shows expert re-reads dominate verify): MUL_MAT_ID path that reads an expert block once for all draft tokens routed to it | the research found llama.cpp Metal re-reads each token's experts in small batches | makes E023 pay at n-max 2-3 |
+| **E023** ✅ 2026-12-17 (opt-in `agent` preset: tool +40%, edit +66%, chat flat) | **Re-test MTP on the current stack**: `--spec-type draft-mtp --spec-draft-n-max 1 / 2 / 3`, alone and stacked with `ngram-mod` (the `edit` preset flags); both-order A/B on chat, tool suite and edit workloads | our only MTP test (E002) ran before the expert cache, under 5-7 GB swap, n-max 1, once. Verify now shares the 2 GB of dense + head reads across draft tokens (Metal `mul_mv_ext` handles 2-8 tokens in one pass) and shares the 26 syncs per step | 0 to +60% if acceptance ≥ 70% |
+| E024 ❌ dropped 2026-12-20 (built: shared-read kernel 28-117% slower) | Multi-token verify for routed experts (only if E023 shows expert re-reads dominate verify): MUL_MAT_ID path that reads an expert block once for all draft tokens routed to it | the research found llama.cpp Metal re-reads each token's experts in small batches | makes E023 pay at n-max 2-3 |
 | E025 | Dense Q8_0 → Q6_K requant (local, from the near-lossless Q8_0; experts untouched). First time the kernel on the exported shapes (`bench/mv_model.sh`) — E017 showed some K-quant kernels are compute-bound on M2 | dense Q8_0 is 0.92 of the 2.41 GB/token | +5-9% decode, PPL ≈ +0.1-0.3% |
-| E026 | Gate addition: top-1 / top-5 logit agreement vs the unmodified model as an early cheap check — never replacing coding/tool gates (logits can pass while coding fails) | catches regressions earlier | process |
+| E026 ✅ 2026-12-20 (`fast` agrees with the unmodified model on 96.9% of top-1 tokens) | Gate addition: top-1 / top-5 logit agreement vs the unmodified model as an early cheap check — never replacing coding/tool gates (logits can pass while coding fails) | catches regressions earlier | process |
 | E027 | Whole model GPU-resident: Unsloth UD-IQ1_M main (~10.8 GB, needs download OK) → no CPU-side experts, no syncs; retune wired limit ~13 GB | removes the 23 ms idle outright; quality cost KLD 0.25 vs 0.09 (Unsloth) → separate lossy preset | +40-100% (est.) |
-| E028 | Small-op fusion (T7-T9) only if a fresh profile after E023-E025 shows ≥ 3% of wall in elementwise/norm ops | ~15 ms/token kernel inefficiency is partly launch overhead | +0-5% |
+| E028 ⏭ skipped 2026-12-20 (no small-op type above ~2% of GPU op time) | Small-op fusion (T7-T9) only if a fresh profile after E023-E025 shows ≥ 3% of wall in elementwise/norm ops | ~15 ms/token kernel inefficiency is partly launch overhead | +0-5% |
 | — | Dropped from the earlier draft: requant from a higher-precision source (Q8_0 = 60 GB, BF16 = 113 GB, disk 39 GB free); custom engine (no evidence it beats our stack on unmodified weights) | | |
 
 ### 5a. Metal trick checklist (each measured on/off, kept only if faster here)
@@ -250,7 +250,7 @@ Base = E005 best (stock MoE cache 3072 MiB, cpu-share 0, macOS direct I/O, `--n-
 | T10, T13, T15, T16 | — | DeltaNet 2.3%, no allocs in profile, quality item, FA 1.2% | — | — | skipped |
 
 **E006 stacked** (T14a + `--n-cpu-moe 26 --moe-cache-mib 4096`, `results/e006_final_*`): server decode **14.07 cold / 16.46 warm / 12.94 tool**, prompt 24-60 tok/s, cold TTFT 2.8 s; **16K prompt (15,659 tok): prefill 102.5 tok/s, decode 14.9 tok/s** (baseline 5.06); PPL **3.4125** identical; peak RSS 11.8 GB; SSD 500-620 MB/s at 95-120 KB/IO.
-- Single-kernel tuning had little headroom on M2: the big mat-vecs already run at ~89% of bandwidth. The wins came from one pathological shape (k=256) and from how the experts are split between static GPU placement and the MoE cache.
+- Single-kernel tuning had little headroom on M2: the big mat-vecs run at 61-79 GB/s (89 GB/s is the stream rate), so some kernel headroom remains (~15 ms/token in the E022 accounting). The wins came from one pathological shape (k=256) and from how the experts are split between static GPU placement and the MoE cache.
 
 ### E007 model co-design — imatrix re-mix (2026-12-13): rejected
 
@@ -314,7 +314,7 @@ Base = E005 best (stock MoE cache 3072 MiB, cpu-share 0, macOS direct I/O, `--n-
 | PPL (fixed text, 24×512) | 3.4125 | **3.4125** (bit-identical) |
 | Gates | tool call OK | coding 5/5, tools 20/20, 64K 3-needle 3/3 |
 
-≈ **3.5-4× faster decode, ~10× faster prefill than stock**, quality unchanged.
+Round-2 estimate (superseded by the same-session Round 4 comparison, §7: decode ~1.7-4.4x short chat / 3.9x at 16K / 3.5x at 64K, prefill 3.7-4.2x, `fast` PPL +1.5%).
 
 What worked (in order of gain):
 1. **E005 MoE cache + macOS direct I/O**: stock `--moe-cache-mib` (GPU slots for CPU-side experts, recency×frequency LRU) plus an 18-line patch enabling its F_NOCACHE `pread` reader on macOS (it was iOS-only). Decode ×2.4-3.4, prefill ×4-5, TTFT 13 s → 3 s.
@@ -322,7 +322,7 @@ What worked (in order of gain):
 3. **`-fa on`** (E002): +11% decode, +34% at 16K.
 4. **T14a** q8_0 short-row mat-vec geometry: hyper-connection gate kernel 2.25× faster, +2.5-11% decode.
 
-What did not: KV q8_0, `-ub`, 8 threads, MTP speculative decoding (-25-35%), lower `--n-cpu-moe` without the cache (wired GPU memory starves the page cache), the 12288 MB limit on its own, engram streamer (engram is 0.5% of I/O, skipped), generic mat-vec `nsg` tuning and FMA dequant (kernels already ~89% of bandwidth), the imatrix re-mix (PPL +19-27% for +1-7% speed; requantizing 3-bit IQ experts loses too much), ANE prefill (≤ 15% upside, needs a new backend).
+What did not: KV q8_0, `-ub`, 8 threads, MTP speculative decoding (-25-35%), lower `--n-cpu-moe` without the cache (wired GPU memory starves the page cache), the 12288 MB limit on its own, engram streamer (engram is 0.5% of I/O, skipped), generic mat-vec `nsg` tuning and FMA dequant (no gain measured; big mat-vecs at 61-79 GB/s), the imatrix re-mix (PPL +19-27% for +1-7% speed; requantizing 3-bit IQ experts loses too much), ANE prefill (≤ 15% upside, needs a new backend).
 
 Where the remaining gap is (after round 2): ~35% GPU idle per decode token from 26 MoE-cache slot-map syncs — inherent on Metal + 16 GB because the CUDA in-graph lookup needs the GPU to read host experts in place (E010); expert misses on cold prompts; the LM head is now 3 ms (q4_K). Next candidates would need new data or hardware: re-mixing from a higher-precision source (download) so more experts fit in RAM, or a machine with more unified memory (all experts resident → no per-layer syncs).
 
@@ -368,6 +368,47 @@ Rules: both-order A/B, PPL budget ≤ 3.515 for the fast preset, gates on the fi
 | Decode @ 16K | 13.01 / 13.71 | 11.40 / 12.80 | −9% (mixed) |
 
 Final gates on the round-3 stack (`results/r3_*`): fast coding **5/5**, tools **18/20** (exactly the threshold; two calendar/search requests answered in text), edit tools 19/20, ultra-ctx 64K needle **3/3** (prefill 125, decode 12.4 tok/s). PPL of the fast stack **3.4624** (budget 3.515). Net: a clear prefill gain, decode about neutral overall (warm/tool up, cold and long-context decode slightly down within noise), large wins on copy-heavy edit turns via the opt-in preset.
+
+### Round 4: 8-bit dense track (2026-12-17 to 2026-12-20)
+
+The Mac was rebooted between the E023 runs (2026-12-17) and the E024/E026 runs (2026-12-20). Only same-session A/B deltas are used for decisions.
+
+| Step | What was done | Result | Decision |
+|---|---|---|---|
+| **E023** MTP re-test | `--spec-type draft-mtp --spec-draft-n-max 2 / 3`, order base-2-3-3-2-base, then 16K both orders. n-max 1 only appeared in a first screen that ran out of GPU memory: MTP does not fit next to a 4096 MiB expert cache, so these runs use 3584 MiB | Decode, mean of two runs, base vs n=2 vs n=3: cold chat 13.9 / 13.7 / 13.6 (flat), tool call 13.3 / 17.8 / **18.6 (+40%)**, edit turn 14.2 / 19.5 / **23.6 (+66%)**. 16K: decode 14.1 / 14.2 / 13.8 (flat, n=3 ranged 11.5-16.1), prefill 139.7 / 127.0 / 121.7 (-9% / -13%). Draft acceptance (n=3): chat 44-48%, 16K 57%, edit 99%, tool 100% (30 tokens only) | opt-in `agent` preset, n=3. Not in `fast`: no gain on chat, slower long prefill |
+| **E024** one expert read for all draft tokens | Expert overlap traced in 4-token verify steps, then a MUL_MAT_ID kernel for IQ3_XXS / IQ3_S that unpacks a shared expert once (correct in 48/48 backend tests) | Distinct / selected experts 0.70 (edit) and 0.59 (tool), so at most 30-41% of expert reads could be saved; experts are ~34% of GPU op time with MTP. The kernel itself ran **28-117% slower** than stock in all 13 IQ3_XXS shapes timed, even when all tokens share every expert (run on battery, same-run off/on/on/off; IQ3_S was cut off by the time cap, so not timed) | drop, `patches/E024-shared-expert-read.DROPPED.patch`. One implementation was tried; a better kernel is possible, but the ceiling is low |
+| **E026** logit agreement | Greedy next-token agreement with the unmodified model over 8 prompts x 64 positions (`gates.py logits`, reference `bench/e026_logits_ref.json`). The reference model scores 512/512 against itself | `fast`: top-1 **96.9%** (496/512), top-5 overlap 93.4% | keep as an early check (pass at 90% / 80%). Never replaces the coding and tool gates |
+| **E028** small-op fusion | Per-op GPU profile | Small ops total ~17% of GPU op time, overstated by the one-buffer-per-op profiler; no single type above ~2% | skip |
+
+**Stock vs best, 2026-12-20, same session** (`bench/stock_vs_best.sh r4q8`, order S1 B1 B2 S2, then B64 S64, then PPL). Stock = original UD-Q2_K_XL, `-ngl 999 --n-cpu-moe 22`, no patch env vars, no `-fa`, default batches. Best = `fast`. Swap was 4.5-7 GB throughout, so single runs are noisy; numbers are the two runs (mean).
+
+| tok/s | Stock S1 / S2 (mean) | Best B1 / B2 (mean) | Ratio |
+|---|---|---|---|
+| Decode, cold chat | 3.45 / 9.16 (6.3) | 15.34 / 15.73 (15.5) | 2.5x (1.7-4.6x) |
+| Decode, warm chat | 3.78 / 8.22 (6.0) | 15.06 / 17.17 (16.1) | 2.7x |
+| Decode, tool call | 4.22 / 7.12 (5.7) | 8.45 / 15.74 (12.1) | 2.1x |
+| Cold TTFT (s) | 18.1 / 9.4 | 2.74 / 2.86 | 3-6x faster |
+| 16K decode | 3.46 / 4.31 (3.9) | 14.88 / 15.27 (15.1) | **3.9x** |
+| 16K prefill | 29.1 / 28.9 (29.0) | 86.2 / 131.0 (108.6) | 3.7x (B1 heavy swap) |
+| 64K decode (1 run) | 3.66 | 12.99 | **3.5x** |
+| 64K prefill (1 run) | 26.7 (38 min) | 111.8 (9 min) | **4.2x** |
+| PPL (fixed text) | 3.4125 | 3.4624 | +1.5% |
+
+**Speculation variants** (`r4spec_*`, order N1 M1 X1 X2 M2 N2, decode tok/s cold chat / tool / edit). N = ngram-mod (`edit` preset), M = MTP n=3 cache 3584 (`agent`), X = both:
+
+| | Run 1 | Run 2 | Mean |
+|---|---|---|---|
+| N | 16.3 / 15.8 / 22.4 | 14.7 / 13.4 / 19.3 | 15.5 / 14.6 / 20.8 |
+| M | 16.1 / 23.2 / 26.3 | 7.1 / 6.4 / 18.4 (outlier: memory pressure) | M1 only: 16.1 / 23.2 / 26.3 |
+| X | 15.7 / 23.0 / 23.8 | 12.9 / 21.8 / 24.1 | 14.3 / 22.4 / 23.9 |
+
+MTP wins tool (+46% over N) and edit turns (+26%); combining with ngram adds nothing. Keep `agent` = MTP n=3 opt-in; `edit` unchanged; `fast` unchanged (no chat gain, slower long prefill).
+
+**`agent` preset gates** (`results/r4_agent_gates.log`): coding 5/5, tools 20/20, logits 498/512 (97.3%). Pass. 64K needle not re-run: `ultra-ctx` stack unchanged since round 3 (3/3).
+
+**Independent audit (2026-12-20, fresh read-only agent): STOP the 8-bit track.** Default decode was flat in round 3 and round 4 (two rounds < 5%), E024 and E028 measured negative or < 3%. Ratios to publish: 16K decode 3.9x, 64K decode 3.5x and prefill 4.2x (single runs), 16K prefill 3.7x (3.0-4.5x), short chat a range (1.7-4.4x, stock runs disagree), PPL +1.5%. Barrier as written: the 26 slot-map syncs (~0.87 ms each: ~0.2 GPU wait, ~0.2 miss load, 0.27 CPU encode, so not all idle GPU time) plus ~15 ms kernel inefficiency; the sync barrier only holds while experts live on the CPU side, so it is structural for this track, not for the project (E027 whole-model-on-GPU stays open, needs approval of a download). Overlapping encode with the wait was already tried as pre-encode (E020, no gain). Open: M3/M4 runs to choose MTP alone vs MTP + ngram; stock vs best compares stack against stack (different head, flags).
+
+In a 4-token verify step, loading missing experts costs 1.2-3.5 ms per CPU-side layer (0.4-2.1 loads), more than the GPU wait (0.5-1.2 ms). Expert loading, not repeated expert reads, is what limits MTP here.
 
 ## 8. Design notes
 

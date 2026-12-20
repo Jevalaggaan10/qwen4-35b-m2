@@ -1,0 +1,228 @@
+diff -ru a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp	2026-12-20 11:13:44
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp	2026-12-20 11:13:44
+@@ -1627,7 +1627,11 @@
+             }
+     };
+ 
+-    snprintf(base, 256, "kernel_mul_mv_id_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
++    // E024 (qwen4-35b-m2): GGML_METAL_MOE_SHARE=1 unpacks an expert once for all tokens of a 2-4 token ubatch that selected it
++    static const bool moe_share = [] { const char * v = getenv("GGML_METAL_MOE_SHARE"); return v && atoi(v) != 0; }();
++    const bool share = moe_share && (tsrc0 == GGML_TYPE_IQ3_XXS || tsrc0 == GGML_TYPE_IQ3_S) && tsrc1 == GGML_TYPE_F32 &&
++        op->src[2]->ne[1] >= 2 && op->src[2]->ne[1] <= 4;
++    snprintf(base, 256, "kernel_mul_mv_id_%s%s_%s%s", share ? "share_" : "", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
+     snprintf(name, 256, "%s_nsg=%d_split=%d", base, nsg, split);
+ 
+     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+diff -ru a/ggml/src/ggml-metal/kernels/mul_mv.metal b/ggml/src/ggml-metal/kernels/mul_mv.metal
+--- a/ggml/src/ggml-metal/kernels/mul_mv.metal	2026-12-20 11:13:44
++++ b/ggml/src/ggml-metal/kernels/mul_mv.metal	2026-12-20 11:13:44
+@@ -3665,3 +3665,151 @@
+ template [[host_name("kernel_mul_mv_id_iq4_nl_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_nl_f32_impl <N_R0_IQ4_NL>>>;
+ template [[host_name("kernel_mul_mv_id_iq4_xs_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_xs_f32_impl <N_R0_IQ4_XS>>>;
+ template [[host_name("kernel_mul_mv_id_tq2_0_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_tq2_0_f32_impl  <N_R0_TQ2_0>>>;
++
++// E024 (qwen4-35b-m2): GGML_METAL_MOE_SHARE=1. Mat-vec of the experts of a 2-4 token ubatch (verify step of speculative decoding):
++// an expert that several tokens selected is unpacked once and multiplied with the vectors of all of them.
++// The threadgroups of (token, expert slot) pairs whose expert an earlier token also selected return at once.
++template<short nr0, short NV>
++void mul_mv_id_share_iq3(
++        constant ggml_metal_kargs_mul_mv_id & args,
++        device const char * src0,
++        thread device const float * const * ys,
++        thread device float * const * dsts,
++        threadgroup char * shmem,
++        int r0, ushort tiisg, ushort sgitg, bool is_s) {
++    const short NSG = FC_mul_mv_nsg;
++    const int first_row = (r0 * NSG + sgitg) * nr0;
++    const int nb32 = args.ne00 / 32;
++    const short ntx  = FC_mul_mv_split ? nb32 : 32;
++    const short nrep = 32 / ntx;
++    const short ix   = tiisg % ntx;
++    const short irep = tiisg / ntx;
++    const short row0 = (nr0 * irep      ) / nrep;
++    const short row1 = (nr0 * (irep + 1)) / nrep;
++
++    threadgroup uint32_t * svalues = (threadgroup uint32_t *) shmem;
++    threadgroup uint8_t  * ssigns  = (threadgroup uint8_t  *)(svalues + 256);
++    if (is_s) {
++        const int pos = (32*sgitg + tiisg)*8;
++        for (int i = 0; i < 8; ++i) svalues[pos + i] = iq3s_grid[pos + i];
++    } else {
++        int pos = (32*sgitg + tiisg)*4;
++        for (int i = 0; i < 4; ++i) svalues[pos + i] = iq3xxs_grid[pos + i];
++        pos = (32*sgitg + tiisg)*2;
++        for (int i = 0; i < 2; ++i) ssigns[pos + i] = ksigns_iq2xs[pos + i];
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    float sumf[nr0][NV];
++    for (short r = 0; r < nr0; ++r) for (short v = 0; v < NV; ++v) sumf[r][v] = 0.f;
++    float4 yl[NV][8];
++
++    device const char * xrow = src0 + (first_row + row0)*args.nb01;
++    for (int ib32 = ix; ib32 < nb32; ib32 += ntx) {
++        for (short v = 0; v < NV; ++v) {
++            device const float4 * y4 = (device const float4 *) (ys[v] + 32*ib32);
++            for (short i = 0; i < 8; ++i) yl[v][i] = y4[i];
++        }
++        const int ibl = ib32 / (QK_K / 32);
++        const int ib  = ib32 % (QK_K / 32);
++
++        device const char * xp = xrow;
++        for (short row = row0; row < row1; row++, xp += args.nb01) {
++            float acc[NV];
++            for (short v = 0; v < NV; ++v) acc[v] = 0.f;
++            float d;
++            if (is_s) {
++                device const block_iq3_s & xb = ((device const block_iq3_s *) xp)[ibl];
++                device const uint8_t * qs = xb.qs + 8*ib;
++                device const uint8_t * sg = xb.signs + 4*ib;
++                const uint8_t qh = xb.qh[ib];
++                d = (float) xb.d * (1 + 2*((xb.scales[ib/2] >> 4*(ib%2)) & 0xf));
++                for (short l = 0; l < 8; ++l) {
++                    const uint32_t g = svalues[qs[l] + (((uint) (qh >> l) & 1) << 8)];
++                    const uint8_t sb = sg[l/2] >> (4*(l%2));
++                    const float4 q = select(float4(as_type<uchar4>(g)), -float4(as_type<uchar4>(g)), bool4(sb & 1, sb & 2, sb & 4, sb & 8));
++                    for (short v = 0; v < NV; ++v) acc[v] += dot(yl[v][l], q);
++                }
++            } else {
++                device const block_iq3_xxs & xb = ((device const block_iq3_xxs *) xp)[ibl];
++                device const uint8_t  * q3  = xb.qs + 8*ib;
++                device const uint16_t * gas = (device const uint16_t *)(xb.qs + QK_K/4) + 2*ib;
++                const uint32_t aux32 = gas[0] | (gas[1] << 16);
++                d = (float) xb.d * (0.5f + (aux32 >> 28)) * 0.5f;
++                for (short l = 0; l < 8; ++l) {
++                    const uint32_t g = svalues[q3[l]];
++                    const uint8_t sb = ssigns[(aux32 >> 7*(l/2)) & 127] >> (4*(l%2));
++                    const float4 q = select(float4(as_type<uchar4>(g)), -float4(as_type<uchar4>(g)), bool4(sb & 1, sb & 2, sb & 4, sb & 8));
++                    for (short v = 0; v < NV; ++v) acc[v] += dot(yl[v][l], q);
++                }
++            }
++            for (short v = 0; v < NV; ++v) sumf[row][v] += d * acc[v];
++        }
++    }
++
++    for (int row = 0; row < nr0 && first_row + row < args.ne0; ++row) {
++        for (short v = 0; v < NV; ++v) {
++            const float sum_all = simd_sum(sumf[row][v]);
++            if (tiisg == 0) dsts[v][first_row + row] = sum_all;
++        }
++    }
++}
++
++template<short nr0, short nr0_split, bool is_s>
++kernel void kernel_mul_mv_id_share_iq3(
++        constant ggml_metal_kargs_mul_mv_id & args,
++        device const char * src0s,
++        device const char * src1,
++        device       char * dst,
++        device const char * ids,
++        threadgroup  char * shmem [[threadgroup(0)]],
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiitg[[thread_index_in_threadgroup]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]],
++        ushort3 ntg [[threads_per_threadgroup]]) {
++    const int it  = tgpig.z/args.nei0;
++    const int idx = tgpig.z%args.nei0;
++
++    const int32_t i02 = ((device const int32_t *) (ids + it*args.nbi1))[idx];
++    device float * dst0 = (device float *) dst + (idx + (int64_t) it*args.ne1)*args.ne0;
++    if (i02 == -1) {
++        const ushort nth = ntg.x*ntg.y*ntg.z;
++        for (int i0 = tiitg; i0 < args.ne0; i0 += nth) dst0[i0] = 0.0f;
++        return;
++    }
++
++    device const float * ys[4];
++    device       float * dsts[4];
++    ys[0]   = (device const float *) (src1 + (idx % args.ne11)*args.nb11 + it*args.nb12);
++    dsts[0] = dst0;
++    short nv = 1;
++    for (int t = 0; t < args.nei1; ++t) {
++        if (t == it) continue;
++        device const int32_t * tids = (device const int32_t *) (ids + t*args.nbi1);
++        for (int j = 0; j < args.nei0; ++j) {
++            if (tids[j] != i02) continue;
++            if (t < it) return; // an earlier token owns this expert
++            ys[nv]   = (device const float *) (src1 + (j % args.ne11)*args.nb11 + t*args.nb12);
++            dsts[nv] = (device float *) dst + (j + (int64_t) t*args.ne1)*args.ne0;
++            nv++;
++            break;
++        }
++    }
++
++    device const char * src0 = src0s + i02*args.nb02;
++#define SHARE_RUN(NR, NV) mul_mv_id_share_iq3<NR, NV>(args, src0, ys, dsts, shmem, tgpig.x, tiisg, sgitg, is_s)
++#define SHARE_SWITCH(NR) switch (nv) { case 1: SHARE_RUN(NR, 1); break; case 2: SHARE_RUN(NR, 2); break; case 3: SHARE_RUN(NR, 3); break; default: SHARE_RUN(NR, 4); break; }
++    if (FC_mul_mv_split) {
++        SHARE_SWITCH(nr0_split)
++    } else {
++        SHARE_SWITCH(nr0)
++    }
++#undef SHARE_SWITCH
++#undef SHARE_RUN
++}
++
++typedef decltype(kernel_mul_mv_id_share_iq3<N_R0_IQ3_XXS, N_R0_IQ3_XXS_SPLIT, false>) kernel_mul_mv_id_share_t;
++
++template [[host_name("kernel_mul_mv_id_share_iq3_xxs_f32")]] kernel kernel_mul_mv_id_share_t kernel_mul_mv_id_share_iq3<N_R0_IQ3_XXS, N_R0_IQ3_XXS_SPLIT, false>;
++template [[host_name("kernel_mul_mv_id_share_iq3_s_f32")]]   kernel kernel_mul_mv_id_share_t kernel_mul_mv_id_share_iq3<N_R0_IQ3_S,   N_R0_IQ3_S_SPLIT,   true>;
+diff -ru a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+--- a/src/llama-moe-cache.cpp	2026-12-20 11:13:44
++++ b/src/llama-moe-cache.cpp	2026-12-20 11:13:44
+@@ -1979,14 +1979,17 @@
+         const int64_t tp3 = sync_prof ? ggml_time_us() : 0;
+         // the next copy synchronizes the backend before it changes the slot map again
+         ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
+-        if (sync_prof && n_tokens == 1) {
+-            static int64_t n = 0, t_wait = 0, t_plan = 0, t_up = 0, t_map = 0, n_fill = 0;
++        if (sync_prof && n_tokens >= 1 && n_tokens <= 8) {
++            // one set of counters per ubatch size, so the verify steps of speculative decoding (2-8 tokens) print separately (E024)
++            struct prof { int64_t n = 0, t_wait = 0, t_plan = 0, t_up = 0, t_map = 0, n_fill = 0; };
++            static prof ps[9];
++            prof & p = ps[n_tokens];
+             const int64_t tp4 = ggml_time_us();
+-            t_wait += tp1 - tp0; t_plan += tp2 - tp1; t_up += tp3 - tp2; t_map += tp4 - tp3; n_fill += (int64_t) fills.size(); n++;
+-            if (n % 2000 == 0) {
+-                fprintf(stderr, "E013 moe_copy n=%lld: wait+readback %.1f us, plan %.1f us, expert uploads(incl. pread) %.1f us, slot-map set %.1f us, fills/call %.2f\n",
+-                        (long long) n, (double) t_wait/n, (double) t_plan/n, (double) t_up/n, (double) t_map/n, (double) n_fill/n);
+-                n = t_wait = t_plan = t_up = t_map = n_fill = 0;
++            p.t_wait += tp1 - tp0; p.t_plan += tp2 - tp1; p.t_up += tp3 - tp2; p.t_map += tp4 - tp3; p.n_fill += (int64_t) fills.size(); p.n++;
++            if (p.n % 1000 == 0) {
++                fprintf(stderr, "E013 moe_copy ntok=%lld n=%lld: wait+readback %.1f us, plan %.1f us, expert uploads(incl. pread) %.1f us, slot-map set %.1f us, fills/call %.2f\n",
++                        (long long) n_tokens, (long long) p.n, (double) p.t_wait/p.n, (double) p.t_plan/p.n, (double) p.t_up/p.n, (double) p.t_map/p.n, (double) p.n_fill/p.n);
++                p = prof();
+             }
+         }
+ 
+diff -ru a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+--- a/tests/test-backend-ops.cpp	2026-12-20 11:13:44
++++ b/tests/test-backend-ops.cpp	2026-12-20 11:13:44
+@@ -14994,6 +14994,12 @@
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3,  GGML_TYPE_BF16, 16, 16,   64, {1, 1}, {4, 2}, {0, 2, 1, 3}));
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16,     GGML_TYPE_BF16, 16,  3,  256, {1, 1}, {4, 2}, {0, 2, 1, 3}));
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3,  GGML_TYPE_BF16, 16,  3,  256, {1, 1}, {4, 2}, {0, 2, 1, 3}));
++
++    // E024 temporary
++    for (ggml_type t : {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S}) for (int nm : {8, 16, 32, 256}) for (int n : {1, 2, 4}) {
++        test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, nm, 8, true,   512, n, 2048));
++        test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, nm, 8, false, 2048, n,  512));
++    }
+     // MUL_MAT_ID: MMVQ, MMQ without and with a broadcast src1 (quantized once per token), MMVF with several tokens
+     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K,     GGML_TYPE_BF16, 8, 2, true,  256,  1, 1024));
+     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K,     GGML_TYPE_BF16, 8, 2, false, 256, 32, 1024));
+@@ -16859,6 +16865,12 @@
+ // Test cases for performance evaluation: should be representative of real-world use cases
+ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+     std::vector<std::unique_ptr<test_case>> test_cases;
++
++    // E024 temporary
++    for (ggml_type t : {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S}) for (int nm : {8, 16, 32, 256}) for (int n : {1, 2, 4}) {
++        test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, nm, 8, true,   512, n, 2048));
++        test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, nm, 8, false, 2048, n,  512));
++    }
+ 
+     test_cases.emplace_back(new test_timestep_embedding());
+     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));
