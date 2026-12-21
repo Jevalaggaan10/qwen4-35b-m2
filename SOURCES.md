@@ -65,7 +65,7 @@ Keep this file current: whenever a new source shapes a decision, add it under th
 
 ## 5. Round 3 research (2026-12-14) — feeds E013-E022
 
-Full synthesis: [reports/MoE decode speedups on M2.md](reports/MoE%20decode%20speedups%20on%20M2.md).
+Full synthesis: [reports/MoE decode speedups on M2.md](reports/MoE%20decode%20speedups%20on%20M2.md). Raw notes per topic: [reports/notes/](reports/notes/).
 
 ### Fewer experts / routing changes
 | Source | Claim | Feeds |
@@ -139,3 +139,13 @@ None of these numbers were reproduced here.
 | M2 Pro 16 GB post — https://x.com/waderzhang/status/2129088462376837173 [abstract] | UD-IQ2_XXS 22.5 tok/s | E027 |
 | CECAR — https://arxiv.org/abs/2611.20119 [abstract] | Cache-aware expert routing, code released | E018 |
 | DraftExpert — https://arxiv.org/abs/2607.24434 [read in part] | Self-speculation for offloaded experts, 1.45x; needs trained draft experts | context |
+| Unsloth/ggml-org Qwen4-35B-A3B on M1 Max 64 GB — https://lilting.ch/en/articles/qwen4-35b-a3b-evo-x2-m1max-test [read] | Fully resident: Q8_0 41.9 tok/s, Q4_K_M 50.0 (tg128); built-in MTP +18-27% on non-thinking tasks, best at 1-2 draft tokens; MLX 4-bit 39-43 | context: with enough memory none of the streaming work here is needed |
+
+## 7. Ternary models considered (2026-12-19/20) — nothing downloaded or run
+
+| Source | What it says | Verdict |
+|---|---|---|
+| Loyal 6GB (LoyalAI, dense ternary) [read: card, patch, GGUF header] | TQ1_0 kernels in its patch are CUDA-only; Metal has TQ2_0, so it would need a TQ1_0 → TQ2_0 conversion (6.16 → ~7.3 GB) | Not pursued: dense, so ~6.8 GB read per token against ~2.4 GB here (ceiling ~13 tok/s, estimate) |
+| Pack of Pups, a ternary Qwen4-35B-A3B — https://huggingface.co/LoyalAI/Pack-of-Pups [vendor] | 11.6 GB weights + 4.4 GB lookup table; keeps 92% of the original's scores on average, 77% on IFBench | Candidate for the "whole model on the GPU" idea (E027) |
+| Pack of Pups Mac GGUF (PTQ1_S, Metal + NEON kernels) — https://huggingface.co/mehmetmilly/Pack-of-Pups-Mac-GGUF [vendor] | 17.1 GB in total (~12.6 GB outside the table); 13-15 tok/s on an M5 Air 16 GB while swapping | Untested here; still too big for a 12 GB GPU limit without offloading a few layers |
+| Pack of Pups Q2_K GGUF — https://huggingface.co/Hugme06/Pack-of-Pups-GGUF [vendor] | 18.6 GB requant | No benefit over the PTQ1_S file |
