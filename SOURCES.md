@@ -121,3 +121,21 @@ Full synthesis: [reports/MoE decode speedups on M2.md](reports/MoE%20decode%20sp
 
 ### Community benchmarks and articles (low trust, context only)
 https://lilting.ch/en/articles/qwen4-35b-a3b-evo-x2-m1max-test · https://yomotherboard.com/qwen-4-35b-a3b-benchmark-on-an-m5-max-macbook-pro/ · https://llmhardware.io/guides/qwen-4-mac-mlx-setup · https://www.mindstudio.ai/blog/qwen4-35b-a3b-quant-comparison · https://braindetox.kr/en/posts/qwen4_on_device_release_2026.html · https://www.techplained.com/qwen-3-5-apple-silicon · https://insiderllm.com/guides/flash-moe-run-397b-model-laptop/ · https://insiderllm.com/guides/qwen35-mac-mlx-vs-ollama/ · https://prismix.dev/news/0fc21c690992 · https://goba-ai-labs.github.io/paper · https://news.ycombinator.com/item?id=43856489 · https://news.ycombinator.com/item?id=50358319 · https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/discussions/14 · https://huggingface.co/mradermacher/Qwen3.6-35B-A3B-GGUF · https://huggingface.co/ubergarm/Qwen3.5-397B-A17B-GGUF · https://huggingface.co/datasets/echodict/llama.cpp/blob/main/src/llama-quant.cpp
+
+## 6. Outside comparison (2026-12-21) — feeds Round 6
+
+None of these numbers were reproduced here.
+
+| Source | What it says | Step |
+|---|---|---|
+| llama.cpp PR #34226 — https://github.com/ggml-org/llama.cpp/pull/34226 [read] | Enables the F_NOCACHE expert reader on macOS; merged 2026-12-10, after our pinned commit. Same change as our E005 patch, so E005 is not needed on newer llama.cpp | E005 |
+| llama.cpp PR #34663 (open) — https://github.com/ggml-org/llama.cpp/pull/34663 [read in part] | One Metal command buffer for all layers with shared-event doorbells: +23-55% decode over tuned `--moe-cache-mib`. Needs Metal 4 / M3 or newer | Round 6 |
+| llama.cpp PR #35007 (open) — https://github.com/ggml-org/llama.cpp/pull/35007 [read in part] | Reads expert tensors ahead for large batches: +22-23% prefill on a 16 GB M4 | Round 6 |
+| BigMoeOnEdge PR #741 (closed) — https://github.com/Helldez/BigMoeOnEdge/pull/741 [read] | In-graph cache lookup through a Metal shared event: -8%; read-ahead: +13%, both on a 16 GB unified-memory laptop | E010 |
+| Unsloth Qwen4 docs — https://unsloth.ai/docs/models/qwen4 [vendor] | Accuracy vs BF16 / tool-call score change: UD-IQ1_M -1.9 / -3.0, UD-IQ2_XXS -1.8 / -1.0, UD-Q2_K_XL -0.6 / +0.2 | E027 |
+| Gethin, M4 16 GB — https://blog.gethin.online/en/qwen4-35b-a3b-on-16gb-mac-mini/ [read in part] | UD-IQ2_XXS fully on the GPU: 25 tok/s; MTP 0.96x there | E027 |
+| qwen4-35b-16gb-mac, M6 16 GB — https://github.com/jason-huanghao/qwen4-35b-16gb-mac [read in part] | 4-bit with the sushi engine, MTP and cache-aware routing: 39-54 tok/s | context |
+| MacDuty, M6 16 GB — https://macduty.com/guides/qwen4-35b-a3b-on-mac-mini-m6-16gb [read in part] | UD-IQ2_XXS about 40 tok/s, UD-IQ2_M about 22 | E027 |
+| M2 Pro 16 GB post — https://x.com/waderzhang/status/2129088462376837173 [abstract] | UD-IQ2_XXS 22.5 tok/s | E027 |
+| CECAR — https://arxiv.org/abs/2611.20119 [abstract] | Cache-aware expert routing, code released | E018 |
+| DraftExpert — https://arxiv.org/abs/2607.24434 [read in part] | Self-speculation for offloaded experts, 1.45x; needs trained draft experts | context |

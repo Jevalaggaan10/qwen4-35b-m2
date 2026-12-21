@@ -458,6 +458,20 @@ n=3: cold +7%, warm +14%, tool +75%, edit +72%, 16K +15%, 16K prefill -7%. Draft
 
 Ceiling: 6-bit reads slightly less per token than the 2.41 GB in E022, so ~17.5 tok/s chat is under half of the batch-1 roofline. Drafting raises the effective number, not the per-step bandwidth. Largest untested idea: E027 (whole model on the GPU, needs a ~11 GB download).
 
+### Round 6: proposed (2026-12-21, nothing run yet)
+
+Outside comparison (SOURCES.md section 6) changed the priorities:
+
+- **Baseline caveat.** "Stock" in Rounds 4-5 is llama.cpp 758aae5 with `--n-cpu-moe 22` and **without** `--moe-cache-mib`, which stock already offers. The stock ratios therefore include the gain from turning that cache on. A fair baseline is the latest llama.cpp with its own cache tuned.
+- **E005 is upstream.** The same macOS change was merged as #34226 on 2026-12-10, after our pinned commit.
+- **E027 target changed** from UD-IQ1_M to UD-IQ2_XXS (11.88 GB): similar size, smaller tool-call loss in the vendor's tests.
+
+| Step | What |
+|---|---|
+| 1 | UD-IQ2_XXS (needs a download OK) and the current 6-bit build on the latest llama.cpp, against its tuned stock cache; same gates |
+| 2 | Study a port of the single-command-buffer streaming idea (#34663) to M1/M2, which it does not support |
+| 3 | Offer whatever holds up upstream |
+
 In a 4-token verify step, loading missing experts costs 1.2-3.5 ms per CPU-side layer (0.4-2.1 loads), more than the GPU wait (0.5-1.2 ms). Expert loading, not repeated expert reads, is what limits MTP here.
 
 ## 8. Design notes

@@ -16,7 +16,7 @@ Two builds of the model: **8-bit** (dense layers Q8_0, the original Unsloth UD-Q
 | Time to first token | 9-18 s | 2.8 s | 10-12 s | **2.4 s** |
 | Perplexity (lower is better) | 3.4125 | 3.4624 | 3.4204 | 3.4589 |
 
-Stock and ours use the same model file and prompts. `6-bit ours` drafts tokens with the model's own prediction head; `8-bit ours` was measured without it, and so were the 64K numbers (`ultra-ctx`). Side by side without drafting, 6-bit is only 0-4% faster than 8-bit. The tool and edit prompts are short and predictable, so real gains vary. Runs are from different sessions with some swapping; [PLAN.md](PLAN.md) has every run.
+Stock and ours use the same model file and prompts. Stock is llama.cpp 758aae5 with experts offloaded to the CPU and its optional expert cache off, so part of the gain is that cache; newer llama.cpp also includes the main patch here ([#34226](https://github.com/ggml-org/llama.cpp/pull/34226)). `6-bit ours` drafts tokens with the model's own prediction head; `8-bit ours` was measured without it, and so were the 64K numbers (`ultra-ctx`). Side by side without drafting, 6-bit is only 0-4% faster than 8-bit. The tool and edit prompts are short and predictable, so real gains vary. Runs are from different sessions with some swapping; [PLAN.md](PLAN.md) has every run.
 
 Measured on a MacBook Pro 13" M2 (Mac14,7), 16 GB, macOS 26.5.
 
