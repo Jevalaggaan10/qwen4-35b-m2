@@ -96,7 +96,7 @@ Full synthesis: [reports/MoE decode speedups on M2.md](reports/MoE%20decode%20sp
 ### Speculative decoding
 | Source | Claim | Feeds |
 |---|---|---|
-| Lan, speculative decoding on Apple (llama.cpp Metal + MLX, M4 Max), https://arxiv.org/pdf/2610.34440 (Oct 2026) [read] | Plain decode fastest on 33/37 prompts; verify re-reads each token's experts | explains E002 MTP loss |
+| Lan, speculative decoding on Apple (llama.cpp Metal + MLX, M4 Max), https://arxiv.org/pdf/2610.34440 (Oct 2026) [read] | Plain decode fastest on 33/37 prompts; verify re-reads each token's experts | explains E002 MTP loss; reversed in Round 5 once the expert cache was in place (n=3: chat +7%, 16K +15%) |
 | Yemets et al., "Evaluating the Applicability of LLM Inference Optimizations on Apple Silicon", https://arxiv.org/abs/2610.31479 [abstract] | All speculative methods slower on Apple | §5b |
 | Cascade, https://arxiv.org/abs/2506.20675 · MoESD https://arxiv.org/abs/2505.19645 · "The Limits of Speculation" https://arxiv.org/html/2609.22156 · Expert coactivation https://arxiv.org/html/2609.22471v1 · Cohere https://arxiv.org/abs/2610.38981 + blog https://cohere.com/blog/mixture-of-experts-models-get-more-from-speculative-decoding · SP-MoE https://arxiv.org/pdf/2510.10302 · SpecMoEOff https://arxiv.org/html/2508.21706v1 | Why speculation hurts batch-1 MoE; when it helps | E002, E015 |
 | Prefetch-Steered Routing, https://arxiv.org/pdf/2610.34721 · AcceptMoE (arXiv 2608.02989) | Block drafting + expert-set restriction: 2.1-2.9× on RTX 4090, lossy | not used |

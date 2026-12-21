@@ -1,20 +1,23 @@
 # qwen4-35b-m2
 
-Qwen4-35B-A3B — a 35B mixture-of-experts model — running at **15+ tokens/s on a base 16 GB M2 MacBook Pro**, with llama.cpp and a few small Metal/I-O patches.
+Qwen4-35B-A3B — a 35B mixture-of-experts model — running at **17+ tokens/s on a base 16 GB M2 MacBook Pro**, with llama.cpp and a few small Metal/I-O patches.
 
 The model is bigger than the machine's memory (27.7 GB of weights on a 16 GB Mac), so most of the work is about moving the right experts at the right time.
 
-Two builds of the model: **8-bit** (dense layers Q8_0, the original Unsloth UD-Q2_K_XL) and **6-bit** (dense layers requantized to Q6_K, 15.9 GB).
+Two builds of the model: **8-bit** (dense layers Q8_0, the original Unsloth UD-Q2_K_XL) and **6-bit** (dense layers requantized to Q6_K, 15.9 GB). The experts are 2-3 bit in both.
 
-| | 8-bit stock | 8-bit ours | 6-bit stock | 6-bit ours |
+| tok/s | 8-bit stock | 8-bit ours | 6-bit stock | 6-bit ours (`fast`) |
 |---|---:|---:|---:|---:|
-| Decode, short chat (tok/s) | 3.5-9 | **15.5** | 6.6-9.5 | **16.6** |
-| Decode at 16K / 64K context | 3.9 / 3.7 | **15.1 / 13.0** | 4.6 / 3.6 | **15.7 / 13.8** |
-| Prefill, 16K / 64K prompt | 29 / 27 | **109 / 112** | 27 / 27 | **133 / 128** |
-| Time to first token | 9-18 s | **2.8 s** | 10-12 s | **2.3 s** |
+| Short chat | 3.5-9 | 15.5 | 6.6-9.5 | **17.5** |
+| Tool call | 4-7 | 8-16 | 4-8 | **28.5** |
+| Editing given text | 3.4-4.3 | 11-16 | 4.1-4.3 | **28.7** |
+| Decode at 16K / 64K context | 3.9 / 3.7 | 15.1 / 13.0 | 4.6 / 3.6 | **18.0 / 13.8** |
+| Prefill, 16K / 64K prompt | 29 / 27 | 109 / 112 | 27 / 27 | **124 / 128** |
+| Time to first token | 9-18 s | 2.8 s | 10-12 s | **2.4 s** |
 | Perplexity (lower is better) | 3.4125 | 3.4624 | 3.4204 | 3.4589 |
 
-Stock and ours run on the same model file, machine and prompts (`bench/stock_vs_best.sh`); each build was measured in its own session. Run the 6-bit build with `MODEL=models/e025/Qwen4-35B-A3B-dense-q6_k-00001-of-00002.gguf launch/qwen4.sh fast`.
+Stock and ours use the same model file and prompts. `6-bit ours` drafts tokens with the model's own prediction head; `8-bit ours` was measured without it, and so were the 64K numbers (`ultra-ctx`). Side by side without drafting, 6-bit is only 0-4% faster than 8-bit. The tool and edit prompts are short and predictable, so real gains vary. Runs are from different sessions with some swapping; [PLAN.md](PLAN.md) has every run.
+
 Measured on a MacBook Pro 13" M2 (Mac14,7), 16 GB, macOS 26.5.
 
 ## Quick start
@@ -30,11 +33,18 @@ git -C vendor/llama.cpp apply ../../patches/{E005-expert-slot-pool,T14-mv-geomet
 cmake -S vendor/llama.cpp -B vendor/llama.cpp/build -DCMAKE_BUILD_TYPE=Release -DGGML_METAL=ON -DLLAMA_CURL=OFF
 cmake --build vendor/llama.cpp/build -j 8 --target llama-server
 
-# 3. let the GPU use 12 GB (resets on reboot)
+# 3. optional: the 6-bit build (without it, the launcher uses the original file)
+cmake --build vendor/llama.cpp/build -j 8 --target llama-quantize
+ln -s ../UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00002-of-00002.gguf models/e025/Qwen4-35B-A3B-dense-q6_k-00002-of-00002.gguf
+vendor/llama.cpp/build/bin/llama-quantize --allow-requantize --keep-split \
+  --tensor-type-file models/e025/types_dense_q6_k.txt \
+  models/UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf models/e025/Qwen4-35B-A3B-dense-q6_k Q5_K_M
+
+# 4. let the GPU use 12 GB (resets on reboot)
 sudo sysctl iogpu.wired_limit_mb=12288
 
-# 4. run — OpenAI-compatible server on 127.0.0.1:8080
-launch/qwen4.sh fast        # or: quality | turbo | ultra-ctx | edit | agent
+# 5. run — OpenAI-compatible server on 127.0.0.1:8080
+launch/qwen4.sh fast        # or: edit | plain | turbo | quality | ultra-ctx
 ```
 
 ## What made it fast
@@ -46,10 +56,11 @@ launch/qwen4.sh fast        # or: quality | turbo | ultra-ctx | edit | agent
 - **Lighter output layer** (q6_K → q4_K) for the `fast` preset.
 - **Cache-aware routing.** A small nudge toward experts already in the GPU cache ([patch](patches/E018-cache-prior.patch)): +6.6% cold decode for +0.85% perplexity.
 - **Bigger prompt batches** (`-ub 1024`): +33% prefill at 16K.
-- **`edit` preset** with n-gram drafting: +34% on turns that rewrite existing text or code.
-- **`agent` preset** with the model's built-in multi-token prediction: +46% on tool calls, +26% on edit turns; no gain on plain chat.
+- **Multi-token prediction.** The model's built-in draft head guesses 3 tokens ahead: +7% on chat, +15% after a 16K prompt, about +70% on tool calls and edits, for 7% slower prefill. The `edit` preset guesses 6: another +20% on tool calls and edits, slower on chat.
 
-Things that didn't help are written down too — speculative decoding for plain chat, spin-waits, re-quantizing experts, fewer experts per token, the Neural Engine — with numbers.
+The measured 6-bit file was built in two steps with a local importance matrix that isn't in this repo; the one-step recipe above should come out nearly the same but hasn't been measured.
+
+Things that didn't help are written down too — n-gram drafting on top of the draft head, spin-waits, re-quantizing experts, fewer experts per token, the Neural Engine — with numbers.
 
 ## Repo
 

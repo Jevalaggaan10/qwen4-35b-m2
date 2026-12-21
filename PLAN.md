@@ -426,6 +426,38 @@ Model `models/e025/Qwen4-35B-A3B-dense-q6_k` (dense layers Q6_K, experts unchang
 
 Gates (`fast` + 6-bit, `results/r4q6_fast_gates.log`): coding 5/5, tools 20/20, logits 492/512 (96.1%). Pass. Best runs agree closely (swap lower than in the 8-bit session). Against the 8-bit `fast` numbers from the earlier session the 6-bit build is ~3-7% faster decode, ~20% faster prefill and slightly lower PPL (3.4589 vs 3.4624), but that is cross-session; a both-order same-session A/B would be needed before switching the default.
 
+### Round 5: 6-bit as default, tuning (2026-12-21)
+
+**8-bit vs 6-bit, same session** (`bench/round5_chain.sh`, order q8 q6 q6 q8, `fast` stack, decode tok/s cold / warm / tool / edit / 16K, 16K prefill). q8_1 was the first run after hours idle and is an outlier on the short tests.
+
+| | cold | warm | tool | edit | 16K | 16K prefill |
+|---|---|---|---|---|---|---|
+| 8-bit run 1 / 2 | 9.8 / 16.0 | 12.1 / 17.6 | 10.6 / 15.9 | 15.4 / 16.9 | 12.9 / 15.2 | 131 / 135 |
+| 6-bit run 1 / 2 | 16.2 / 16.2 | 18.1 / 17.6 | 16.7 / 16.6 | 17.1 / 16.9 | 15.5 / 15.5 | 134 / 134 |
+
+Against the good 8-bit run, 6-bit is +0-4% decode with equal prefill (the ~20% prefill gap across the two Round 4 sessions was swap noise). PPL 3.4589 vs 3.4624. Decision: 6-bit becomes the default file.
+
+**Placement sweep on 6-bit** (`r5pl_*`, n-cpu-moe / cache MiB, mirrored order, mean of two; cold / tool / 16K): 26/4096 16.6 / 16.4 / 15.5; 24/3584 16.7 / 16.7 / 15.1; 28/4608 15.8 / 15.5 / 15.1; 30/5120 15.3 / 15.5 / 14.8; 26/4608 14.2 / 13.1 / 14.3. Keep 26/4096.
+
+**MTP vs MTP + ngram on 6-bit** (`r5sp_*`, M X X M, n=3, cache 3584; cold / tool / edit): MTP 17.7 / 29.0 / 30.1 and 17.8 / 29.4 / 30.0; both 17.9 / 28.7 / 26.0 and 17.9 / 29.0 / 26.3. MTP alone is as good or better, so `agent` stays MTP only. Against plain 6-bit (16.2-16.7 / 16.1-16.7 / 16.8-17.1): about +7% chat, +75% tool, +75% edit.
+
+**MTP draft length on 6-bit** (`bench/round5b_chain.sh`, order 0 3 4 6 6 4 3 0, decode tok/s run 1 / run 2; n=0 uses a 4096 MiB cache, the rest 3584):
+
+| draft tokens | cold | warm | tool | edit | 16K | 16K prefill |
+|---|---|---|---|---|---|---|
+| 0 | 16.5 / 16.2 | 18.0 / 17.6 | 16.5 / 16.1 | 17.2 / 16.2 | 15.8 / 15.6 | 133 / 134 |
+| 3 | 17.6 / 17.5 | 20.1 / 20.5 | 27.9 / 29.1 | 29.0 / 28.5 | 18.1 / 18.0 | 125 / 124 |
+| 4 | 14.9 / 13.5 | 17.0 / 16.8 | 32.0 / 31.2 | 33.0 / 26.4 | 17.8 / 15.0 | 126 / 114 |
+| 6 | 13.7 / 13.8 | 15.8 / 15.7 | 34.5 / 34.5 | 35.9 / 35.6 | 14.1 / 12.1 | 125 / 111 |
+
+n=3: cold +7%, warm +14%, tool +75%, edit +72%, 16K +15%, 16K prefill -7%. Draft acceptance at n=3: chat 42-47%, 16K 53%, edit 99%, tool 100% (30 tokens). The tool and edit prompts are close to fully predictable, so those gains are upper-end.
+
+**Defaults changed:** `fast` = 6-bit + MTP n=3 (replaces the `agent` preset), `edit` = 6-bit + MTP n=6 (replaces ngram-mod), `plain` = 6-bit without drafting. `turbo` and `ultra-ctx` use the 6-bit file without drafting.
+
+**Gates on the new defaults:** `fast` coding 5/5, tools 18/20, logits 491/512; `edit` 5/5, 19/20, 495/512; `ultra-ctx` 64K needle 3/3. All pass; 18/20 is exactly the tool threshold (plain 6-bit scored 20/20, sampling is on, so 1-2 calls of variation is expected but not separated from a real effect).
+
+Ceiling: 6-bit reads slightly less per token than the 2.41 GB in E022, so ~17.5 tok/s chat is under half of the batch-1 roofline. Drafting raises the effective number, not the per-step bandwidth. Largest untested idea: E027 (whole model on the GPU, needs a ~11 GB download).
+
 In a 4-token verify step, loading missing experts costs 1.2-3.5 ms per CPU-side layer (0.4-2.1 loads), more than the GPU wait (0.5-1.2 ms). Expert loading, not repeated expert reads, is what limits MTP here.
 
 ## 8. Design notes
