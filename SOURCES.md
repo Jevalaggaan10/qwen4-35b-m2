@@ -149,3 +149,17 @@ None of these numbers were reproduced here.
 | Pack of Pups, a ternary Qwen4-35B-A3B — https://huggingface.co/LoyalAI/Pack-of-Pups [vendor] | 11.6 GB weights + 4.4 GB lookup table; keeps 92% of the original's scores on average, 77% on IFBench | Candidate for the "whole model on the GPU" idea (E027) |
 | Pack of Pups Mac GGUF (PTQ1_S, Metal + NEON kernels) — https://huggingface.co/mehmetmilly/Pack-of-Pups-Mac-GGUF [vendor] | 17.1 GB in total (~12.6 GB outside the table); 13-15 tok/s on an M5 Air 16 GB while swapping | Untested here; still too big for a 12 GB GPU limit without offloading a few layers |
 | Pack of Pups Q2_K GGUF — https://huggingface.co/Hugme06/Pack-of-Pups-GGUF [vendor] | 18.6 GB requant | No benefit over the PTQ1_S file |
+
+## 8. Metal kernels per chip (2026-12-24)
+
+| Source | What it says | Step |
+|---|---|---|
+| llama.cpp issue #33870 — https://github.com/ggml-org/llama.cpp/issues/33870 [read] | Few-row thresholds were measured on an M3 Ultra; M1, M1 Pro and M1 Max each want different values, M5 a different cap. No M2 data there | E029: M2 values [measured here] |
+| llama.cpp PR #29869 — https://github.com/ggml-org/llama.cpp/pull/29869 [read in part] | The few-row MMA kernels used for drafting and parallel requests | E029 |
+| llama.cpp PR #20399 — https://github.com/ggml-org/llama.cpp/pull/20399 [read in part] | q5_K went from 2 rows to 1 to fix a register spill; 4 rows was not tried for the dense kernel | E029: 4 rows is 1.11-1.17x [measured here] |
+| llama.cpp issue #23752 — https://github.com/ggml-org/llama.cpp/issues/23752 [read in part] | MTP slower than plain decode on an M1 Max 9B; memory pressure from the drafting graph on an M4 Pro | E029 / drafting |
+| MLX PRs #4890, #4629 — https://github.com/ml-explore/mlx/pull/4890 , https://github.com/ml-explore/mlx/pull/4629 [read] | The same problem in MLX: few-row dispatch fixed chip by chip, 35-67% faster decode steps from 4 rows on an M1 Ultra | E029 |
+| ignoxx/llama.cpp-m1-max — https://github.com/ignoxx/llama.cpp-m1-max [read in part] | Kernels tuned for an M1 Max | On our M2 0.77-1.02x of stock [measured here] |
+| sady4850/metal-cost-probe — https://github.com/sady4850/metal-cost-probe [read in part] | Half-float bit unpacking is cheaper per weight on an M1 Pro | Slower in our K-quant kernels on the M2 [measured here] |
+| CadenGithubB/llama-qwen-metal-moe — https://github.com/CadenGithubB/llama-qwen-metal-moe [read in part] | Same fix for narrow q8_0 rows as our T14, found independently on an M1 Max | T14 |
+| MacPaw — https://arxiv.org/abs/2610.31479 [read in part] | Kernel wins change sign between M2 and M4 Pro; drafting often loses on M2 Pro with MLX | E029 |

@@ -1,6 +1,6 @@
 # Third-party notices
 
-The files in `patches/` modify, and contain parts of, [llama.cpp](https://github.com/ggml-org/llama.cpp). `results/ppl_fixed_text.txt` is a copy of llama.cpp documentation. Both are used under this license:
+The files in `patches/` and `skills/apple-silicon-inference/patches/` modify, and contain parts of, [llama.cpp](https://github.com/ggml-org/llama.cpp). `results/ppl_fixed_text.txt` is a copy of llama.cpp documentation. Both are used under this license:
 
 ```
 MIT License

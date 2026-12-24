@@ -62,6 +62,10 @@ The measured 6-bit file was built in two steps with a local importance matrix th
 
 Things that didn't help are written down too — n-gram drafting on top of the draft head, spin-waits, re-quantizing experts, fewer experts per token, the Neural Engine — with numbers.
 
+## Use it on your Mac and your model
+
+The method, scripts and kernel tuner are packed as a skill for coding agents: [skills/apple-silicon-inference](skills/apple-silicon-inference/). It works with any GGUF model, not just this one. Its kernel tuner looks for better Metal kernel shapes on your chip; on this M2 it found +4-6% on a Q4_K_M-like test model when 3-4 tokens are processed at once (as in drafting) and +8-9% on a Q5_K_M-like one.
+
 ## Repo
 
 ```
@@ -71,6 +75,7 @@ reports/       research write-ups (e.g. remaining speed-ups)
 patches/       llama.cpp changes, one per idea (*.DROPPED = measured, rejected)
 launch/        presets
 bench/         benchmarks, A/B harness, quality gates
+skills/        the reusable skill
 ```
 
 ## Credits

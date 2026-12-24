@@ -474,6 +474,24 @@ Outside comparison (SOURCES.md section 6) changed the priorities:
 
 In a 4-token verify step, loading missing experts costs 1.2-3.5 ms per CPU-side layer (0.4-2.1 loads), more than the GPU wait (0.5-1.2 ms). Expert loading, not repeated expert reads, is what limits MTP here.
 
+### E029 per-Mac kernel tuning (2026-12-24): kept as a tool, tok/s on Qwen4 not measured
+
+Question: are llama.cpp's Metal mat-vec shapes right for this M2, and does what we fixed for q8_0 (T14) exist for other types? Tool: `skills/apple-silicon-inference/scripts/ktune.m` times the real shader source with other shapes and checks the output; `kernel_tune.py` runs it on the matrix sizes of a given GGUF. Engine side: `patches/E029-per-mac-kernel-tuning.patch` (llama.cpp 30b3543), environment variables only, stock without them. It contains T14 as `GGML_METAL_MV_SHORT_Q8_0=1`.
+
+| Kernel (M2) | Stock → best | Kernel gain |
+|---|---|---|
+| q5_K, 1 row | 1 → 4 rows per SIMD group | 1.11-1.17x, bit-exact |
+| q8_0, 512 inputs | 4 → 2 SIMD groups | 1.39x |
+| few-row (drafting) q4_K / q5_K / q6_K / q4_0, up to 6144 rows | 16 → 8 SIMD groups | 1.20 / 1.15 / 1.12 / 1.08x |
+| q4_0, q4_K, q6_K, q2_K, 1 row | stock | within ~5% |
+
+- Tokens per second, same binary, order alternated, random-weight 1B-size models: Q4_K_M-like +5.8% / +6.5% at 3 / 4 rows, second session +4.5% / +3.8%; at most ±0.4% at 1-2 rows (control). Q5_K_M-like (8 rounds) +9.0% plain decode, +7.6 / +8.0 / +7.7% at 2 / 3 / 4 rows, ranges apart at 2-4 rows. Runs with another program on the GPU were discarded and repeated.
+- `test-backend-ops`: MUL_MAT 3155/3155 with the settings off, on and at extreme values; MUL_MAT_ID 1741/1741.
+- For our 6-bit Qwen4 file the tool picks q5_K rows 4 (1.14x), q8_0 short rows (1.60x), few-row q5_K / q6_K with 8 SIMD groups (1.06 / 1.07x). On the model (llama.cpp 30b3543 + E029, MTP 3): 462/462 greedy tokens unchanged, coding 5/5, tools 19/20, needle 3/3. No tok/s A/B on it yet; the patch also applies to our pinned, patched 758aae5 tree.
+- Own K-quant kernels with half-float bit unpacking: 0.89-0.98x for q2_K / q4_K / q6_K, dropped.
+- Drafting cost on this M2 (3 rows vs 1): q8_0 ~1.05x, q4_0 1.3x, q6_K 1.5x, q5_K 1.7-1.9x, q4_K 1.8-2.2x. A likely reason why MTP lost at chat on a resident q4_K_M 9B.
+- Trap: another job at 100% GPU cut tok/s 6x mid-session; the scripts now check GPU use before they start.
+
 ## 8. Design notes
 
 ### E004 engram streamer — skipped (2026-12-13)

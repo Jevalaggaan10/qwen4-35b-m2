@@ -1,0 +1,181 @@
+Per-Mac tuning of the Metal matrix-vector kernels.
+
+llama.cpp uses one set of kernel shape numbers for every Apple GPU, and the thresholds of the few-row kernels were
+measured on an M3 Ultra. This patch lets the environment set them. Without a variable, behaviour is unchanged.
+
+  GGML_METAL_MV_ROWS_Q5_K=n    rows per SIMD group (stock 1)
+  GGML_METAL_MV_NSG_<TYPE>=n   SIMD groups per threadgroup, any quant type
+  GGML_METAL_MV_SHORT_Q8_0=1   no idle SIMD groups on rows shorter than 1024
+  GGML_METAL_MMA_MIN_<TYPE>=n  fewest input rows that use the few-row kernels (drafting, parallel requests)
+  GGML_METAL_MMA_NSG_<TYPE>=n, GGML_METAL_MMA_NT_<TYPE>=n   shape of those kernels
+
+Find values with scripts/kernel_tune.py of the apple-silicon-inference skill. Made for llama.cpp 30b3543 (2026-12-21).
+
+--- a/ggml/src/ggml-metal/ggml-metal-common.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-common.cpp
+@@ -5,6 +5,9 @@
+ #include "ggml-impl.h"
+ #include "ggml-backend-impl.h"
+ 
++#include <cctype>
++#include <cstdlib>
++#include <string>
+ #include <vector>
+ 
+ // must stay in sync with the kernel_fwht_<type>_<N> templates in misc.metal. Widths up to
+@@ -126,6 +129,50 @@
+     return step > 0 && src0->ne[0] % step == 0 && src0->nb[0] == ggml_type_size(src0->type);
+ }
+ 
++static std::string ggml_metal_mv_tune_name(int id, int type) {
++    static const char * names[GGML_METAL_MV_TUNE_COUNT] = { "MV_ROWS", "MV_NSG", "MV_SHORT", "MMA_MIN", "MMA_NSG", "MMA_NT" };
++    const char * tname = ggml_type_name((enum ggml_type) type);
++    std::string res = std::string("GGML_METAL_") + names[id] + "_" + (tname ? tname : "");
++    for (char & c : res) {
++        c = (char) toupper((unsigned char) c);
++    }
++    return res;
++}
++
++struct ggml_metal_mv_tune_table {
++    int val[GGML_METAL_MV_TUNE_COUNT][GGML_TYPE_COUNT];
++
++    ggml_metal_mv_tune_table() {
++        for (int i = 0; i < GGML_METAL_MV_TUNE_COUNT; ++i) {
++            for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
++                const char * v = getenv(ggml_metal_mv_tune_name(i, t).c_str());
++                val[i][t] = v ? atoi(v) : -1;
++            }
++        }
++    }
++};
++
++static const ggml_metal_mv_tune_table & ggml_metal_mv_tune_get(void) {
++    static const ggml_metal_mv_tune_table table;
++    return table;
++}
++
++int ggml_metal_mv_tune(enum ggml_metal_mv_tune_id id, enum ggml_type type, int def, int lo, int hi) {
++    const int v = ggml_metal_mv_tune_get().val[id][type];
++    return v >= lo && v <= hi ? v : def;
++}
++
++void ggml_metal_mv_tune_log(void) {
++    for (int i = 0; i < GGML_METAL_MV_TUNE_COUNT; ++i) {
++        for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
++            const int v = ggml_metal_mv_tune_get().val[i][t];
++            if (v >= 0) {
++                GGML_LOG_WARN("%s: %s = %d\n", __func__, ggml_metal_mv_tune_name(i, t).c_str(), v);
++            }
++        }
++    }
++}
++
+ // the fewest src1 rows at which the few-row MMA kernels beat the mat-vec kernels (measured on an M3 Ultra)
+ static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
+     switch (type) {
+@@ -159,7 +206,7 @@
+ 
+     return ggml_metal_op_mul_mat_may_use_mma(op) && ggml_metal_op_mul_mat_mma_type_ok(op) && batch_ok &&
+         ((uintptr_t) src0->data) % 2 == 0 &&
+-        src1->ne[1] >= ggml_metal_mul_mv_mma_rows_min(src0->type) && src1->ne[1] <= GGML_METAL_MMA_ROWS_MAX &&
++        src1->ne[1] >= ggml_metal_mv_tune(GGML_METAL_MMA_MIN, src0->type, ggml_metal_mul_mv_mma_rows_min(src0->type), 2, 17) && src1->ne[1] <= GGML_METAL_MMA_ROWS_MAX &&
+         !ggml_is_transposed(src0) && !ggml_is_transposed(src1) &&
+         src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 && src1->nb[3] % 16 == 0;
+ }
+--- a/ggml/src/ggml-metal/ggml-metal-common.h
++++ b/ggml/src/ggml-metal/ggml-metal-common.h
+@@ -55,6 +55,21 @@
+ bool ggml_metal_op_mul_mat_use_mm   (const struct ggml_tensor * op, bool has_simdgroup_mm);
+ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm);
+ 
++// mat-vec shape settings that can be set per Mac with GGML_METAL_<name>_<TYPE>=<n>, e.g. GGML_METAL_MV_ROWS_Q5_K=4
++enum ggml_metal_mv_tune_id {
++    GGML_METAL_MV_ROWS,  // src0 rows per simdgroup (q5_K)
++    GGML_METAL_MV_NSG,   // simdgroups per threadgroup
++    GGML_METAL_MV_SHORT, // 1: no idle simdgroups on short rows (q8_0)
++    GGML_METAL_MMA_MIN,  // fewest src1 rows that use the few-row MMA kernels
++    GGML_METAL_MMA_NSG,  // simdgroups per threadgroup of those kernels
++    GGML_METAL_MMA_NT,   // 8-row src0 tiles per threadgroup of those kernels
++    GGML_METAL_MV_TUNE_COUNT,
++};
++
++// the value from the environment, or def when it is unset or outside [lo, hi]
++int  ggml_metal_mv_tune(enum ggml_metal_mv_tune_id id, enum ggml_type type, int def, int lo, int hi);
++void ggml_metal_mv_tune_log(void);
++
+ bool ggml_metal_op_mul_mat_use_mma    (const struct ggml_tensor * op);
+ bool ggml_metal_op_mul_mat_may_use_mma(const struct ggml_tensor * op); // graph structure only
+ 
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -161,6 +161,7 @@
+         GGML_LOG_INFO("%s: use fusion         = %s\n", __func__, ggml_metal_fusion_info_enabled(res->finfo) ? "true" : "false");
+         GGML_LOG_INFO("%s: use concurrency    = %s\n", __func__, res->use_concurrency    ? "true" : "false");
+         GGML_LOG_INFO("%s: use graph optimize = %s\n", __func__, res->use_graph_optimize ? "true" : "false");
++        ggml_metal_mv_tune_log();
+ 
+         res->capture_compute = 0;
+         res->capture_started = false;
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -930,11 +930,12 @@
+     } else if (ne01 <= GGML_METAL_MMA_MANY_ROWS) {
+         nsg = GGML_METAL_MMA_NSG_MID_ROWS;
+     }
++    nsg = ggml_metal_mv_tune(GGML_METAL_MMA_NSG, type, nsg, 1, 32);
+     res.nsg = ggml_metal_halve_to_limit(nsg, n_steps);
+ 
+     const int64_t nt_smem   = GGML_METAL_MMA_SMEM_MAX/(int64_t) ggml_metal_mul_mv_mma_smem(res.nsg, 1, res.rt, op->src[0]->type == GGML_TYPE_F8_E4M3);
+     const int64_t nt_rows   = ne01/(GGML_METAL_MIN_THREADGROUPS*GGML_METAL_MMA_TILE);
+-    res.nt = ggml_metal_halve_to_limit(GGML_METAL_MMA_NT_MAX, std::min(nt_smem, nt_rows));
++    res.nt = ggml_metal_halve_to_limit(ggml_metal_mv_tune(GGML_METAL_MMA_NT, type, GGML_METAL_MMA_NT_MAX, 1, 4), std::min(nt_smem, nt_rows));
+ 
+     return res;
+ }
+@@ -1191,7 +1192,7 @@
+         case GGML_TYPE_Q5_K:
+             {
+                 nsg = N_SG_Q5_K;
+-                nr0 = N_R0_Q5_K;
++                nr0 = ggml_metal_mv_tune(GGML_METAL_MV_ROWS, tsrc0, N_R0_Q5_K, 1, 8);
+             } break;
+         case GGML_TYPE_Q6_K:
+             {
+@@ -1308,6 +1309,14 @@
+                 GGML_ABORT("not implemented");
+             }
+     };
++
++    if (ggml_is_quantized(tsrc0)) {
++        nsg = ggml_metal_mv_tune(GGML_METAL_MV_NSG, tsrc0, nsg, 1, 8);
++    }
++    if (tsrc0 == GGML_TYPE_Q8_0 && ggml_metal_mv_tune(GGML_METAL_MV_SHORT, tsrc0, 0, 0, 1)) {
++        // a simdgroup takes 8 blocks of a row per step: more than ceil(blocks/8) groups only idle
++        nsg = std::min(nsg, (ne00/32 + 7)/8);
++    }
+ 
+     GGML_ASSERT(ne12 <= INT16_MAX && ne13 <= INT16_MAX);
+     const int16_t r2 = (int16_t) (ne12 / ne02);
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -467,6 +467,7 @@
+     if (ggml_metal_device_get_props(dev)->has_tensor) {
+         [prep setObject:@"1" forKey:@"GGML_METAL_HAS_TENSOR"];
+     }
++    [prep setObject:[NSString stringWithFormat:@"%d", ggml_metal_mv_tune(GGML_METAL_MV_ROWS, GGML_TYPE_Q5_K, N_R0_Q5_K, 1, 8)] forKey:@"N_R0_Q5_K"];
+ #if GGML_METAL_EMBED_LIBRARY
+     [prep setObject:@"1" forKey:@"GGML_METAL_EMBED_LIBRARY"];
+ #endif
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -66,7 +66,9 @@
+ #define N_R0_Q4_K 2
+ #define N_SG_Q4_K 2
+ 
++#ifndef N_R0_Q5_K // can be set per Mac, see ggml_metal_mv_tune
+ #define N_R0_Q5_K 1
++#endif
+ #define N_SG_Q5_K 2
+ 
+ #define N_R0_Q6_K 2
